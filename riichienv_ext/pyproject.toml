@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "riichienv-ext"
+version = "0.1.0"
+description = "Mortal-46 action codec and event-row encoder on top of RiichiEnv"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["numpy"]
+
+[tool.maturin]
+module-name = "riichienv_ext"
+features = ["python", "pyo3/extension-module"]
