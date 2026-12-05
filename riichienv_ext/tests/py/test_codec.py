@@ -71,3 +71,39 @@ def test_red_five_preference_in_calls():
     la = [Action(ActionType.CHI, 12, [17, 20], 1), Action(ActionType.CHI, 12, [16, 20], 1)]
     assert X.legal_mask(la) == 1 << 38
     assert list(X.resolve_action(la, 38).consume_tiles) == [16, 20]
+
+
+def _kan_cases():
+    from riichienv import Action, ActionType
+    # (action, expected kan tile type)
+    return [
+        # ankan of 5m including the red five (tiles 16..19), identified by its lowest tile
+        (Action(ActionType.ANKAN, 16, [16, 17, 18, 19], 0), 4),
+        # kakan adding the RED 5p (52) to a plain pon
+        (Action(ActionType.KAKAN, 52, [53, 54, 55], 0), 13),
+        # kakan adding a plain 5s to a pon that contains the red five
+        (Action(ActionType.KAKAN, 91, [88, 89, 90], 0), 22),
+        # daiminkan calling the red 5m, consuming three plain fives
+        (Action(ActionType.DAIMINKAN, 16, [17, 18, 19], 1), 4),
+        # daiminkan calling a plain 5p, consuming the red five
+        (Action(ActionType.DAIMINKAN, 53, [52, 54, 55], 1), 13),
+    ]
+
+
+def test_red_five_kans():
+    from riichienv import Action, ActionType
+    for act, kan in _kan_cases():
+        assert X.action_key(act) == (42, kan), act
+        assert X.legal_mask([act]) == 1 << 42
+        assert X.kan_select_mask([act]) == 1 << kan
+        got = X.resolve_action([act], 42, kan)
+        assert got is act or (got.tile, list(got.consume_tiles), int(got.action_type)) == \
+            (act.tile, list(act.consume_tiles), int(act.action_type))
+        assert X.resolve_action([act], 42, (kan + 1) % 34) is None
+    # all together plus a discard of the red five: masks and the right concrete action per kan tile
+    acts = [a for a, _ in _kan_cases()[:3]] + [Action(ActionType.DISCARD, 16, [], 0)]
+    assert X.legal_mask(acts) == (1 << 42) | (1 << 34)
+    assert X.kan_select_mask(acts) == (1 << 4) | (1 << 13) | (1 << 22)
+    for (a, kan) in _kan_cases()[:3]:
+        r = X.resolve_action(acts, 42, kan)
+        assert (r.tile, list(r.consume_tiles)) == (a.tile, list(a.consume_tiles))
