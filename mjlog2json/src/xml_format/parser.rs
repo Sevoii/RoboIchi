@@ -118,7 +118,8 @@ fn conv_shuffle(e: &BytesStart) -> MjlogResult<Action> {
 
 fn conv_go(e: &BytesStart) -> MjlogResult<Action> {
     let t: u32 = get_attribute_value(e, "type")?;
-    let lobby = get_attribute_value(e, "lobby")?;
+    // Old (~2009) logs omit `lobby`; treat as the default lobby 0.
+    let lobby = try_get_attribute_value(e, "lobby")?.unwrap_or(0);
     let room_type_index = (t & 0x20) >> 4 | (t & 0x80) >> 7;
 
     let settings = GameSettings {

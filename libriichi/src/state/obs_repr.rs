@@ -791,6 +791,62 @@ impl PlayerState {
 }
 
 impl PlayerState {
+    /// Legal-action mask only, as a bitset over `ACTION_SPACE` (bit `i` set
+    /// iff action `i` is legal). Mirrors the mask logic of `encode_obs`
+    /// without building the feature tensor, which is far cheaper.
+    #[must_use]
+    pub fn legal_mask_bits(&self, at_kan_select: bool) -> u64 {
+        const _: () = assert!(ACTION_SPACE <= 64);
+        let cans = self.last_cans;
+        let mut m = 0u64;
+        let mut set = |i: usize| m |= 1 << i;
+
+        if cans.can_pass() {
+            let tile_id = self
+                .last_kawa_tile
+                .expect("building chi/pon/daiminkan/ron mask without any kawa tile")
+                .deaka()
+                .as_usize();
+            if !at_kan_select {
+                set(ACTION_SPACE - 1);
+            } else if cans.can_daiminkan {
+                set(tile_id);
+            }
+        }
+        if cans.can_discard && !at_kan_select {
+            self.discard_candidates_aka()
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c)
+                .for_each(|(t, _)| set(t));
+        }
+        if !at_kan_select {
+            let flags = [
+                (cans.can_riichi, 37),
+                (cans.can_chi_low, 38),
+                (cans.can_chi_mid, 39),
+                (cans.can_chi_high, 40),
+                (cans.can_pon, 41),
+                (cans.can_daiminkan || cans.can_ankan || cans.can_kakan, 42),
+                (cans.can_agari(), 43),
+                (cans.can_ryukyoku, 44),
+            ];
+            for (ok, i) in flags {
+                if ok {
+                    set(i);
+                }
+            }
+        } else {
+            if cans.can_ankan {
+                self.ankan_candidates.iter().for_each(|t| set(t.as_usize()));
+            }
+            if cans.can_kakan {
+                self.kakan_candidates.iter().for_each(|t| set(t.as_usize()));
+            }
+        }
+        m
+    }
+
     /// Returns `(obs, mask)`
     #[must_use]
     pub fn encode_obs(&self, version: u32, at_kan_select: bool) -> (Array2<f32>, Array1<bool>) {

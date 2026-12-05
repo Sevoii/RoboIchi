@@ -37,6 +37,10 @@ pub struct GameplayLoader {
     always_include_kan_select: bool,
     #[pyo3(get)]
     augmented: bool,
+    /// Skip building obs tensors; only record actions, legal-mask bits,
+    /// event indices and metadata. Used for event-sequence preprocessing.
+    #[pyo3(get)]
+    skip_obs: bool,
 
     #[derivative(Debug = "ignore")]
     player_names_set: AHashSet<String>,
@@ -57,6 +61,12 @@ pub struct Gameplay {
     pub apply_gamma: Vec<bool>,
     pub at_turns: Vec<u8>,
     pub shantens: Vec<i8>,
+    /// Index into the mjai event list of the event this decision follows.
+    pub event_idxs: Vec<u32>,
+    /// Legal action mask as bitset (bit i = action i legal).
+    pub mask_bits: Vec<u64>,
+    /// Whether this entry is the second-stage kan tile selection.
+    pub kan_selects: Vec<bool>,
 
     // per game
     pub grp: Grp, // actually per kyoku though
@@ -66,6 +76,7 @@ pub struct Gameplay {
 
 struct LoaderContext<'a> {
     config: &'a GameplayLoader,
+    event_idx: usize,
     invisibles: Option<&'a [Invisible]>,
 
     state: PlayerState,
@@ -90,6 +101,7 @@ impl GameplayLoader {
         trust_seed = false,
         always_include_kan_select = true,
         augmented = false,
+        skip_obs = false,
     ))]
     fn new(
         version: u32,
@@ -99,6 +111,7 @@ impl GameplayLoader {
         trust_seed: bool,
         always_include_kan_select: bool,
         augmented: bool,
+        skip_obs: bool,
     ) -> Self {
         let player_names = player_names.unwrap_or_default();
         let player_names_set = player_names.iter().cloned().collect();
@@ -112,6 +125,7 @@ impl GameplayLoader {
             trust_seed,
             always_include_kan_select,
             augmented,
+            skip_obs,
             player_names_set,
             excludes_set,
         }
@@ -257,6 +271,15 @@ impl Gameplay {
     fn take_shantens(&mut self) -> Vec<i8> {
         mem::take(&mut self.shantens)
     }
+    fn take_event_idxs(&mut self) -> Vec<u32> {
+        mem::take(&mut self.event_idxs)
+    }
+    fn take_mask_bits(&mut self) -> Vec<u64> {
+        mem::take(&mut self.mask_bits)
+    }
+    fn take_kan_selects(&mut self) -> Vec<bool> {
+        mem::take(&mut self.kan_selects)
+    }
 
     fn take_grp(&mut self) -> Grp {
         mem::take(&mut self.grp)
@@ -284,6 +307,7 @@ impl Gameplay {
 
         let mut ctx = LoaderContext {
             config,
+            event_idx: 0,
             invisibles,
             state: PlayerState::new(player_id),
             kyoku_idx: 0,
@@ -296,7 +320,8 @@ impl Gameplay {
 
         // It is guaranteed that there are at least 4 events.
         // tsumo/dahai -> ryukyoku/hora -> end kyoku -> end game
-        for wnd in events.windows(4) {
+        for (i, wnd) in events.windows(4).enumerate() {
+            ctx.event_idx = i;
             data.extend_from_event_window(&mut ctx, wnd.try_into().unwrap())?;
         }
 
@@ -314,6 +339,7 @@ impl Gameplay {
         let LoaderContext {
             config,
             invisibles,
+            event_idx: _,
             state,
             kyoku_idx,
             opponent_states,
@@ -451,17 +477,28 @@ impl Gameplay {
     }
 
     fn add_entry(&mut self, ctx: &LoaderContext<'_>, at_kan_select: bool, label: usize) {
-        let (feature, mask) = ctx.state.encode_obs(ctx.config.version, at_kan_select);
-        self.obs.push(feature);
+        if ctx.config.skip_obs {
+            self.mask_bits.push(ctx.state.legal_mask_bits(at_kan_select));
+        } else {
+            let (feature, mask) = ctx.state.encode_obs(ctx.config.version, at_kan_select);
+            let bits = mask
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
+            self.obs.push(feature);
+            self.masks.push(mask);
+            self.mask_bits.push(bits);
+        }
         self.actions.push(label as i64);
-        self.masks.push(mask);
+        self.event_idxs.push(ctx.event_idx as u32);
+        self.kan_selects.push(at_kan_select);
         self.at_kyoku.push(ctx.kyoku_idx as u8);
         // only discard and kan will discount
         // self.apply_gamma.push(label <= 37);
         self.at_turns.push(ctx.state.at_turn());
         // self.shantens.push(ctx.state.shanten());
 
-        if let Some(invisibles) = ctx.invisibles {
+        if let (Some(invisibles), false) = (ctx.invisibles, ctx.config.skip_obs) {
             let invisible_obs = invisibles[ctx.kyoku_idx].encode(
                 &ctx.opponent_states,
                 ctx.yama_idx,
