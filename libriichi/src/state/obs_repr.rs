@@ -562,7 +562,7 @@ impl<'a> ObsEncoderContext<'a> {
         self.idx += 1;
 
         if self.version == 4 {
-            if let Ok(SinglePlayerTables { max_ev_table }) = state.single_player_tables() {
+            if let Ok(SinglePlayerTables { max_ev_table, .. }) = state.single_player_tables() {
                 // Get the max EV from the table that maximizes EV, which should
                 // be the global max EV.
                 //

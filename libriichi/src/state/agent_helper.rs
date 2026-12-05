@@ -589,6 +589,15 @@ impl PlayerState {
             max_ev_table[0].tile = self.last_self_tsumo.unwrap();
         }
 
-        Ok(SinglePlayerTables { max_ev_table })
+        Ok(SinglePlayerTables {
+            max_ev_table,
+            tsumos_left,
+            cur_shanten,
+            can_discard,
+            calc_haitei,
+            calc_double_riichi,
+            num_doras_in_fuuro,
+            prefer_riichi,
+        })
     }
 }
