@@ -78,7 +78,7 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None):
     w = batch["dec_weight"].float()
     ce, correct = policy_terms(out, batch)
     wsum = w.sum().clamp(min=1e-6)
-    policy = (w * ce).sum() / wsum
+    policy = torch.where(w > 0, ce, 0.0).mul(w).sum() / wsum  # weight-0 rows never contribute (even if inf)
     terms = {"policy": policy}
 
     if any(getattr(cfg, k) for k in ("w_next_kind", "w_next_actor", "w_next_tile")) and "next" in out:
