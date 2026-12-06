@@ -35,6 +35,11 @@ except ImportError as e:  # pragma: no cover
 
 import torch
 
+try:  # arena protocol (Apache-2.0 package roboichi.arena)
+    from roboichi.arena.agents import Agent as _Base
+except ImportError:  # pragma: no cover
+    _Base = object
+
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_WEIGHTS_DIR = REPO / "mortal" / "mortal"
 
@@ -68,7 +73,7 @@ def _load_model_module(path: Path):
     return mod
 
 
-class MortalAgent:
+class MortalAgent(_Base):
     """Batched Mortal opponent / baseline.
 
     ``act(batch)`` takes the dict returned by ``VecEnv.poll()`` and returns ``int16[n_decisions]`` Mortal-46
@@ -94,6 +99,9 @@ class MortalAgent:
         answered (the other rows of the returned array are -1).  Must not change during a game.  Default: all.
     """
 
+    name = "mortal"
+    needs_events = True
+
     def __init__(self, weights_dir=None, device=None, version: int = 4, batch_size: int = 256, greedy: bool = True,
                  temperature: Optional[float] = None, *, seed: int = 0, amp: Optional[str] = None,
                  skip_forced: bool = True, controlled=None, log_examples: int = 20,
@@ -111,7 +119,7 @@ class MortalAgent:
         self.use_batch_encoder = use_batch_encoder
         self._rng = np.random.default_rng(seed)
         self._load()
-        self._states: list = []  # [game][seat] -> riichi.state.PlayerState | None
+        self._states: dict = {}  # (game, seat) -> riichi.state.PlayerState
         self.reset_stats()
 
     # ------------------------------------------------------------------------------------------------ setup
@@ -149,41 +157,32 @@ class MortalAgent:
         return self.stats["mask_agree"] + self.stats["mask_disagree"]
 
     # --------------------------------------------------------------------------------------- event feeding
-    def _ensure(self, n_games: int):
-        if len(self._states) < n_games:
-            self._states.extend([[None] * 4 for _ in range(n_games - len(self._states))])
-
-    def _feed(self, batch, ctrl: np.ndarray):
-        """Update the PlayerStates of all controlled streams from the CSR event rows of `batch`."""
-        n_games = len(batch["new_game"])
-        self._ensure(n_games)
+    def _feed(self, batch, streams):
+        """Update PlayerStates from the CSR event rows of `batch`.  `streams`: list of (game, seat, k, new_game)
+        where `k` is the CSR stream index of the rows (poll(): game*4+seat; AgentBatch: the row number)."""
         evo = batch["ev_offsets"]
         kyo = batch["ky_offsets"]
         oco = batch["oc_offsets"]
-        # flat python lists (one conversion per poll)
+        # flat python lists (one conversion per call)
         et = batch["ev_type"].tolist(); ea = batch["ev_actor"].tolist(); eg = batch["ev_target"].tolist()
         ep = batch["ev_pai"].tolist(); ef = batch["ev_flags"].tolist(); ec = batch["ev_consumed"].tolist()
         kb = batch["ky_bakaze"].tolist(); kk = batch["ky_kyoku"].tolist(); kh = batch["ky_honba"].tolist()
         kt = batch["ky_kyotaku"].tolist(); ko = batch["ky_oya"].tolist(); kd = batch["ky_dora_marker"].tolist()
         ks = batch["ky_scores"].tolist(); kth = batch["ky_tehais"].tolist()
         ocd = batch["oc_deltas"].tolist(); ocu = batch["oc_ura_markers"].tolist()
-        new_game = batch["new_game"].tolist()
         evo_l = evo.tolist(); kyo_l = kyo.tolist(); oco_l = oco.tolist()
         PS = riichi.state.PlayerState
         fed = 0
         touched = []
-        for g in range(n_games):
-            if new_game[g]:
+        for (g, s, k, newg) in streams:
+            if newg:
                 self.stats["new_games"] += 1
-                self._states[g] = [PS(s) if ctrl[g, s] else None for s in range(4)]
-            for s in range(4):
-                if not ctrl[g, s]:
-                    continue
-                k = g * 4 + s
+                self._states[(g, s)] = PS(s)
+            if True:
                 r0, r1 = evo_l[k], evo_l[k + 1]
                 if r0 == r1:
                     continue
-                st = self._states[g][s]
+                st = self._states.get((g, s))
                 if st is None:
                     raise RuntimeError(f"events for game {g} seat {s} without start_game (controlled set changed "
                                        "mid-game?)")
@@ -241,16 +240,27 @@ class MortalAgent:
 
     # ---------------------------------------------------------------------------------------------- act
     def act(self, batch) -> np.ndarray:
+        """`batch`: an arena ``AgentBatch`` (rows = decisions of this agent's seats, per-row perspective events)
+        or the raw dict of ``VecEnv.poll()`` (all seats; see ``controlled``)."""
         t_all = time.perf_counter()
-        n_games = len(batch["new_game"])
-        ctrl = self.controlled(batch) if callable(self.controlled) else self.controlled
-        ctrl = np.ones((n_games, 4), bool) if ctrl is None else np.asarray(ctrl, bool)
-
+        poll_mode = isinstance(batch, dict) and "n_decisions" in batch
+        if poll_mode:
+            n_games = len(batch["new_game"])
+            ctrl = self.controlled(batch) if callable(self.controlled) else self.controlled
+            ctrl = np.ones((n_games, 4), bool) if ctrl is None else np.asarray(ctrl, bool)
+            ng = batch["new_game"].tolist()
+            streams = [(g, s, g * 4 + s, ng[g]) for g in range(n_games) for s in range(4) if ctrl[g, s]]
+            n = int(batch["n_decisions"])
+        else:
+            n = len(batch)
+            ctrl = None
+            ngl = batch["new_game"].tolist()
+            streams = [(g, s, i, ngl[i]) for i, (g, s) in enumerate(zip(batch["game_idx"].tolist(),
+                                                                         batch["seat"].tolist()))]
         t0 = time.perf_counter()
-        touched = self._feed(batch, ctrl)
+        touched = self._feed(batch, streams)
         self.stats["t_update"] += time.perf_counter() - t0
 
-        n = int(batch["n_decisions"])
         out = np.full(n, -1, np.int16)
         if n == 0:
             self.stats["t_total"] += time.perf_counter() - t_all
@@ -260,9 +270,9 @@ class MortalAgent:
 
         # streams the engine asks (for the "lib can act but engine does not ask" check)
         asked = {(gi[i], se[i]) for i in range(n)}
-        for (g, s) in touched:
+        for (g, s) in (touched if poll_mode else ()):
             if (g, s) not in asked:
-                cans = self._states[g][s].last_cans
+                cans = self._states[(g, s)].last_cans
                 if cans.can_act:
                     self.stats["lib_actable_not_asked"] += 1
                     ex = self.stats["unasked_examples"]
@@ -274,7 +284,7 @@ class MortalAgent:
         t0 = time.perf_counter()
         for i in range(n):
             g, s = gi[i], se[i]
-            if not ctrl[g, s]:
+            if ctrl is not None and not ctrl[g, s]:
                 continue
             self.stats["decisions"] += 1
             m_ours = masks[i]
@@ -284,7 +294,7 @@ class MortalAgent:
                 out[i] = m_ours.bit_length() - 1
                 self.stats["forced_skipped"] += 1
                 continue
-            st = self._states[g][s]
+            st = self._states.get((g, s))
             if st is None:
                 raise RuntimeError(f"decision for game {g} seat {s} without a PlayerState")
             cans = st.last_cans
@@ -335,7 +345,7 @@ class MortalAgent:
                     out[i] = int(self._rng.choice(ACTION_SPACE, p=p))
                 assert masks[i] >> int(out[i]) & 1, "Mortal produced an action outside the engine mask"
             self.stats["t_model"] += time.perf_counter() - t0
-        sel = np.array([bool(ctrl[gi[i], se[i]]) for i in range(n)])
+        sel = np.ones(n, bool) if ctrl is None else np.array([bool(ctrl[gi[i], se[i]]) for i in range(n)])
         assert (out[sel] >= 0).all()
         self.stats["t_total"] += time.perf_counter() - t_all
         return out
@@ -349,7 +359,7 @@ class MortalAgent:
         return (m & -m).bit_length() - 1
 
     def _example(self, g, s, ksel, m_ours, cans, m_lib=0):
-        st = self._states[g][s]
+        st = self._states.get((g, s))
         return {"game": g, "seat": s, "kan_select": ksel, "ours": _bits(m_ours), "lib": _bits(m_lib),
                 "cans": {k: getattr(cans, k) for k in dir(cans) if k.startswith("can_") and getattr(cans, k) is True},
                 "info": st.brief_info().replace("\n", " | ")[:300] if st is not None else ""}
@@ -390,3 +400,13 @@ class MortalAgent:
 
     # convenience: arena protocol alias
     __call__ = act
+
+
+def mortal(**kw) -> MortalAgent:
+    """Factory for ``python -m roboichi.arena ... --baseline roboichi.agents.mortal_agent:mortal`` (fp32 greedy,
+    shipped v4 weights, forced decisions skipped)."""
+    return MortalAgent(**kw)
+
+
+def mortal_fp16() -> MortalAgent:
+    return MortalAgent(amp="fp16")

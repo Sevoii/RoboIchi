@@ -75,3 +75,16 @@ python -m roboichi.agents.bench_mortal --slots 64 256 [--no-batch-encoder] [--am
 python -m roboichi.agents.bench_mortal --amp-check
 ```
 Results and findings are in the WP-H report / progress log of `docs/plans/riichienv_ext_plan.md`.
+
+### Arena (`python -m roboichi.arena`)
+
+`MortalAgent` subclasses `roboichi.arena.agents.Agent` (`needs_events = True`) and accepts an `AgentBatch`: row i
+is a decision, its per-row CSR events are the perspective rows accumulated since this (slot, seat) was last seen,
+`new_game` resets the `PlayerState`. Factories: `roboichi.agents.mortal_agent:mortal` (fp32 greedy) and
+`:mortal_fp16`.
+
+```
+python -m roboichi.arena --challenger roboichi.agents.mortal_agent:mortal --baseline random --mode 1v3 --seeds 0:50 --slots 200
+```
+(the arena imports run in-process; the `--slots` value is also the max batch the model sees). The agent still
+accepts a raw `poll()` dict (all seats, optional `controlled` mask) for use outside the arena.

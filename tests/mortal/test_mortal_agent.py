@@ -120,3 +120,14 @@ def test_batch_encoder_matches_single_encoder():
     e1 = X.VecEnv(4, list(range(3300, 3304)))
     e2 = X.VecEnv(4, list(range(3300, 3304)))
     assert (play(e1, a)["scores"] == play(e2, b)["scores"]).all()
+
+
+def test_arena_protocol_1v3_vs_random():
+    from roboichi.arena.core import run_arena
+    ag = MortalAgent(skip_forced=False)
+    res = run_arena(ag, "random", "0:3", mode="1v3", slots=12)
+    _report(ag, "arena 1v3")
+    _assert_clean(ag)
+    assert ag.stats["encoded"] > 500
+    text = str(res.__dict__ if hasattr(res, "__dict__") else res)
+    assert text
