@@ -46,7 +46,10 @@ Baseline (from M7): base ~21k tok/s (~5 TFLOPS achieved, ~20% of the card), prox
   1. LR: scale Muon LR and AdamW LR together by {0.5, 1, 2, 4} x current (4 runs).
   2. tokens per optimizer step: {65k, 131k, 262k} (2 new runs).
   3. Aux loss weight multiplier (all aux heads together): {0, 0.5, 1, 2} x current (3 new runs).
-  3b. MoE balancing: `moe.balance = "bias"` vs the loss (1 run + 1 with jitter if bias run shows early imbalance).
+  3b. MoE specialization arm (replaces the plain balancing arm; run after `wp/moespec` merges), at the chosen LR,
+      ~5 runs: baseline; router on AdamW without weight decay; w_lb 0.001; `moe.balance="bias"` (u=0.02); best
+      combination. Select on val NLL, then per-token router entropy, MI(expert; token kind / decision class).
+      Motivation: at LR 4x per-token router entropy ~1.9-1.97 of max 2.08 (near-uniform) vs 1.6 at 1x.
   4. Warmup length and final LR fraction only if 1-3 show instability (optional, <= 2 runs).
 - Then a short **base transfer check**: 2 runs of ~30 min at the chosen LR and 0.5x of it, to confirm the proxy LR
   transfers (Muon LR is roughly width-independent, but verify).
