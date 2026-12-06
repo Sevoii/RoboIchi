@@ -80,10 +80,8 @@ def _next_targets(batch):
 
 
 def _sum_ce(logits, target):
-    keep = target != IGNORE
-    if not keep.any():
-        return logits.sum() * 0.0
-    return F.cross_entropy(logits[keep].float(), target[keep], reduction="sum")
+    # ignore_index keeps this free of host syncs (no boolean-mask indexing); all-ignored -> exact 0 with a graph
+    return F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), target.reshape(-1), ignore_index=IGNORE, reduction="sum")
 
 
 def denominators(batch):
@@ -126,7 +124,7 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
     sh = (batch["aux_shanten"].long() + 1).clamp(0, out["shanten"].shape[-1] - 1)
     terms["shanten"] = F.cross_entropy(out["shanten"].float(), sh, reduction="sum") / cl("shanten")
     terms["outcome"] = F.cross_entropy(out["outcome"].float(), batch["aux_outcome"].long(), reduction="sum") / cl("outcome")
-    ntok = float(batch["attention_mask"].sum())
+    ntok = batch["attention_mask"].sum()  # device scalar: no host sync
     terms["lb"], terms["z"] = out["lb"] * ntok / cl("tokens"), out["z"] * ntok / cl("tokens")
 
     total = terms["policy"] + sum(getattr(cfg, f"w_{k}") * terms[k] for k in

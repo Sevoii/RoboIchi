@@ -352,8 +352,9 @@ class Trainer:
                 loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl, denoms)
             self.scaler.scale(loss).backward()
             terms["total"] = loss.detach()
-            for k, v in terms.items():
-                acc[k] = acc.get(k, 0.0) + float(v)
+            for k, v in terms.items():  # stays on device; one host fetch per optimizer step
+                acc[k] = acc[k] + v if k in acc else v
+        acc = dict(zip(acc, torch.stack([v.float() for v in acc.values()]).tolist())) if acc else acc
         for opt in self.opts.values():
             self.scaler.unscale_(opt)
         gn = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"]))

@@ -72,14 +72,16 @@ class MoEFFN(nn.Module):
         self.shared = SwiGLU(d, h)
         self.experts = nn.ModuleList(SwiGLU(d, h) for _ in range(self.n))
 
-    def forward(self, x, ids=None, valid=None):
-        B, L, d = x.shape
-        flat = x.reshape(-1, d)
-        logits = self.router(flat).float()
-        probs = logits.softmax(-1)
-        fresh = ids is None
-        ids = probs.argmax(-1) if fresh else ids.reshape(-1)
-        gate = probs.gather(1, ids[:, None])
+    @staticmethod
+    def _use_grouped(flat):
+        """Grouped GEMM needs CUDA + bf16 operands (the autocast case); everything else uses the per-expert loop."""
+        if not flat.is_cuda:
+            return False
+        dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else flat.dtype
+        return dt == torch.bfloat16 and hasattr(torch, "_grouped_mm")
+
+    def _looped(self, flat, ids):
+        """Reference path: sort, one matmul per non-empty expert (host sync for the segment sizes)."""
         order = torch.argsort(ids, stable=True)
         counts = torch.bincount(ids, minlength=self.n).tolist()
         xs, parts, off = flat[order], [], 0
@@ -90,6 +92,32 @@ class MoEFFN(nn.Module):
         ys = torch.cat(parts)
         routed = torch.empty_like(ys)
         routed[order] = ys
+        return routed
+
+    def _grouped(self, flat, ids):
+        """Same math as ``_looped`` with two grouped GEMMs over expert-sorted rows; segment offsets stay on the device
+        (no host sync). Weights are cast to bf16 here exactly as autocast would cast them inside nn.Linear."""
+        bf = torch.bfloat16
+        order = torch.argsort(ids, stable=True)
+        offs = torch.cumsum(torch.bincount(ids, minlength=self.n), 0, dtype=torch.int32)
+        up = torch.stack([e.up.weight for e in self.experts]).to(bf)      # [E, 2h, d]
+        down = torch.stack([e.down.weight for e in self.experts]).to(bf)  # [E, d, h]
+        xs = flat.index_select(0, order).to(bf)
+        g, u = torch._grouped_mm(xs, up.transpose(1, 2), offs=offs).chunk(2, dim=-1)
+        ys = torch._grouped_mm(F.silu(g) * u, down.transpose(1, 2), offs=offs)
+        inv = torch.empty_like(order)
+        inv[order] = torch.arange(len(order), device=order.device)
+        return ys.index_select(0, inv)
+
+    def forward(self, x, ids=None, valid=None):
+        B, L, d = x.shape
+        flat = x.reshape(-1, d)
+        logits = self.router(flat).float()
+        probs = logits.softmax(-1)
+        fresh = ids is None
+        ids = probs.argmax(-1) if fresh else ids.reshape(-1)
+        gate = probs.gather(1, ids[:, None])
+        routed = self._grouped(flat, ids) if self._use_grouped(flat) else self._looped(flat, ids)
         out = self.shared(flat) + gate.to(routed.dtype) * routed
         stats = None
         if fresh:
