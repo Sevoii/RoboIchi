@@ -41,3 +41,4 @@ research_notes/
 # Sample DB extracts and Python caches
 db/*.db
 __pycache__/
+docs/reviews
