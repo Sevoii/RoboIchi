@@ -47,6 +47,17 @@ pub mod kind {
     pub const COUNT: u8 = 21;
 }
 
+/// Decision class bitfield.
+pub mod dec_class {
+    pub const FORCED: u8 = 1 << 0;
+    pub const ALL_LAST: u8 = 1 << 1;
+    pub const CALL: u8 = 1 << 2;
+    pub const RIICHI: u8 = 1 << 3;
+    pub const PUSH_FOLD: u8 = 1 << 4;
+    pub const NEAR_TENPAI: u8 = 1 << 5;
+    pub const EXTRA: u8 = 1 << 6;
+}
+
 /// `flags` bits.
 pub mod flag {
     pub const TSUMOGIRI: u16 = 1 << 0;
@@ -383,6 +394,7 @@ pub struct Dec {
     pub mask: u64,
     pub kan_select: bool,
     pub weight: u8,
+    pub class: u8,
     pub opp_tenpai: [u8; 3],
     /// wait sets of the three opponents (relative order), bit i = tile type i
     pub waits: [u64; 3],
@@ -1603,27 +1615,53 @@ impl Tokenizer {
     }
 
     fn record_decision(&mut self, a: &ActionIn, mask: u64, pos: usize) {
-        let all_last = self.r.bakaze >= 2 || (self.r.bakaze == 1 && self.r.kyoku >= 4);
-        let forced = mask.count_ones() == 1;
-        let mut w = if forced { 0 } else if all_last { 2 } else { 1 };
-        if !forced {
-            w = w.max(a.extra_weight);
+        use dec_class::*;
+
+        let me = a.seat as usize;
+        let in_riichi = |seat: usize| {
+            self.r.riichi_accepted[seat] || self.r.riichi_declared[seat]
+                || (self.r.last_discard_riichi
+                    && self.r.last_discard.is_some_and(|(actor, _)| actor as usize == seat))
+        };
+        let discard = !a.kan_select && mask & ((1 << 37) - 1) != 0 && !in_riichi(me);
+        let response = self.r.last_core_actor != a.seat && self.r.last_core_ty == EV_DAHAI;
+        let shanten = if self.cfg.aux || discard {
+            shanten::shanten(&counts34(&self.r.hands[me]), self.r.melds[me].len()) as i8
+        } else {
+            0
+        };
+        let mut class = 0;
+        for (applies, bit) in [
+            (mask.count_ones() == 1, FORCED),
+            (self.r.bakaze >= 2 || (self.r.bakaze == 1 && self.r.kyoku >= 4), ALL_LAST),
+            (!a.kan_select && response && mask & (0x1f << 38) != 0, CALL),
+            (!a.kan_select && mask & (1 << 37) != 0, RIICHI),
+            (discard && (0..4).any(|seat| seat != me && in_riichi(seat)), PUSH_FOLD),
+            (discard && shanten <= 1, NEAR_TENPAI),
+            (a.extra_weight > 0, EXTRA),
+        ] {
+            if applies {
+                class |= bit;
+            }
         }
+        let weight = if class & FORCED != 0 {
+            0
+        } else {
+            (if class != 0 { 2 } else { 1 }).max(a.extra_weight)
+        };
         let mut d = Dec {
             pos: pos as u32,
             target: a.action,
             mask,
             kan_select: a.kan_select,
-            weight: w,
+            weight,
+            class,
             opp_tenpai: [0; 3],
             waits: [0; 3],
-            shanten: 0,
+            shanten,
             outcome: 0,
         };
         if self.cfg.aux {
-            let me = a.seat as usize;
-            let nm = self.r.melds[me].len();
-            d.shanten = shanten::shanten(&counts34(&self.r.hands[me]), nm) as i8;
             for i in 1..4 {
                 let o = (me + i) % 4;
                 let h = &self.r.hands[o];
@@ -1667,6 +1705,32 @@ mod tests {
     use super::*;
     use crate::events::EventEncoder;
     use serde_json::{json, Value};
+
+    #[test]
+    fn decision_classes_use_pre_action_state() {
+        use dec_class::*;
+        let mut tk = Tokenizer::new(Config::player(0));
+        let mut act = ActionIn::new(0, 0);
+        act.extra_weight = 3;
+        tk.r.bakaze = 1;
+        tk.r.kyoku = 4;
+        tk.r.riichi_declared[1] = true;
+        tk.r.hands = vec![[0; HAND_N]; 4];
+        for tile in [0, 1, 2, 9, 10, 11, 18, 19, 20, 24, 25, 26, 27, 27] {
+            tk.r.hands[0][tile] += 1;
+        }
+        tk.record_decision(&act, 1 | (1 << 37), 0);
+        let d = tk.decs.last().unwrap();
+        assert_eq!(d.class, ALL_LAST | RIICHI | PUSH_FOLD | NEAR_TENPAI | EXTRA);
+        assert_eq!(d.weight, 3);
+
+        tk.r.last_core_ty = EV_DAHAI;
+        tk.r.last_core_actor = 1;
+        tk.record_decision(&act, 1 << 42, 0);
+        let d = tk.decs.last().unwrap();
+        assert_eq!(d.class, FORCED | ALL_LAST | CALL | EXTRA);
+        assert_eq!(d.weight, 0);
+    }
 
     #[test]
     fn f16_roundtrip_values() {

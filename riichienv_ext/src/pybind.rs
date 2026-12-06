@@ -367,6 +367,7 @@ pub(crate) fn output_to_dict<'py>(py: Python<'py>, o: Output, aux: bool) -> PyRe
     d.set_item("dec_target", PyArray1::from_vec(py, o.dec_target))?;
     d.set_item("dec_mask", PyArray1::from_vec(py, o.dec_mask))?;
     d.set_item("dec_kan_select", PyArray1::from_vec(py, o.dec_kan_select))?;
+    d.set_item("dec_class", PyArray1::from_vec(py, o.dec_class))?;
     d.set_item("dec_weight", f16_array(py, o.dec_weight, &[nd])?)?;
     if aux {
         d.set_item("aux_opp_tenpai", PyArray1::from_vec(py, o.aux_opp_tenpai).reshape([nd, 3])?)?;
