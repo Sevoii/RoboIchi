@@ -89,6 +89,10 @@ class Agent:
     name: str = "agent"
     needs_events: bool = False
 
+    def check_rule(self, rule) -> None:
+        """Optional preflight: raise (ValueError) if this agent cannot play under `rule` (the value given to
+        ``run_arena(rule=...)``; None = default Tenhou). Called once before the VecEnv is built."""
+
     def __call__(self, batch: AgentBatch) -> np.ndarray:
         return self.act(batch)
 

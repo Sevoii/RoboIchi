@@ -26,5 +26,6 @@ pub(crate) fn register_module(
     let m = PyModule::new(py, "state")?;
     m.add_class::<ActionCandidate>()?;
     m.add_class::<PlayerState>()?;
+    m.add_function(wrap_pyfunction!(obs_repr::encode_obs_batch_py, &m)?)?;
     add_submodule(py, prefix, super_mod, &m)
 }
