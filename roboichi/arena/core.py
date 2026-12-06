@@ -95,6 +95,8 @@ def run_arena(
     agents: List[Agent] = [make_agent(challenger), make_agent(baseline)]
     if agents[0] is agents[1]:
         raise ValueError("challenger and baseline must be distinct agent objects")
+    for a in agents:
+        a.check_rule(rule)  # agents may reject rule configurations they cannot play
     names = [a.name for a in agents]
     if names[0] == names[1]:
         names = [f"{names[0]}(A)", f"{names[1]}(B)"] if mode == "2v2" else [f"{names[0]}(chal)", f"{names[1]}(base)"]

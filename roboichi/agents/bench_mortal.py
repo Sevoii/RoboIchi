@@ -35,7 +35,7 @@ def run(slots, games, batch_size, amp, batch_encoder, skip_forced=True, seed0=10
                t_update=s["t_update"], t_encode=s["t_encode"], t_model=s["t_model"],
                t_env=wall - s["t_total"], enc_ms=1e3 * s["t_encode"] / ne, model_ms=1e3 * s["t_model"] / ne,
                avg_batch=ne / max(s["forward_batches"], 1), disagree=s["mask_disagree"],
-               subst={k: s[k] for k in ("mask_disagree", "lib_cannot_act", "no_intersection", "nonfinite_q", "agari_vetoed")})
+               subst={k: s[k] for k in ("mask_disagree", "lib_cannot_act", "no_intersection", "nonfinite_q", "lib_actable_not_asked", "agari_vetoed")})
     return row
 
 

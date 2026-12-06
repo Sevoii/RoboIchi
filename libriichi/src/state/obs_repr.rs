@@ -899,3 +899,16 @@ impl PlayerState {
         self.rule_based_agari()
     }
 }
+
+#[pymethods]
+impl PlayerState {
+    /// Legal-action bitset (bit i = Mortal-46 action i legal) without building the observation; same logic as
+    /// the mask returned by `encode_obs`. Errors if libriichi believes there is nothing to do.
+    #[pyo3(name = "legal_mask")]
+    fn legal_mask_py(&self, at_kan_select: bool) -> PyResult<u64> {
+        if !self.last_cans.can_act() {
+            return Err(pyo3::exceptions::PyValueError::new_err("state cannot act"));
+        }
+        Ok(self.legal_mask_bits(at_kan_select))
+    }
+}

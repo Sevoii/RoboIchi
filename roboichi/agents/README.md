@@ -110,3 +110,25 @@ accepts a raw `poll()` dict (all seats, optional `controlled` mask) for use outs
 * Tests: `tests/mortal/test_mortal_parity.py` (scripted chained kakan with a real chankan choice compared to
   native `PlayerState`, agari-guard veto/allowed, strict, scalar-vs-batch encoder elementwise incl. multi-option
   kan-select, native `riichi.mjai.Bot` replay parity, arena with fewer slots than jobs).
+
+### Review fixes (WP-H round 3)
+
+* **Strict + forced decisions.** In strict mode a singleton (or one-option kan-select) mask is compared with
+  libriichi's `PlayerState.legal_mask(kan_select)` (new pymethod, no observation encoding) *before* the shortcut
+  is taken; a mismatch or "cannot act" raises. Raw polls also raise (strict) / count and print
+  (`lib_actable_not_asked`) when libriichi can act in a stream the engine did not ask. In arena mode the agent only
+  sees decision rows, so this check cannot run there (documented limitation; masks of decisions are still checked).
+* **Non-finite Q** is checked on every action of the intersection of the engine and libriichi masks (illegal
+  `-inf` outside it is expected); an empty intersection (`no_intersection`) and bad inference (`nonfinite_q`) are
+  separate counters / errors.
+* **Agari-guard tie-break** takes the LAST equal maximum after a veto (Rust `max_by(total_cmp)`).
+  The constructor fails early if the libriichi build lacks `rule_based_agari` (rebuild from this worktree).
+* **Arena rule hook.** `roboichi.arena.agents.Agent.check_rule(rule)` (default no-op, generic) is called by
+  `run_arena` for both agents before the VecEnv is built; `MortalAgent` implements it with `check_rule`
+  (kokushi-on-ankan rejected). `run_arena(..., rule={"allows_ron_on_ankan_for_kokushi_musou": True})` now fails up front.
+  Raw-poll users must call `mortal_agent.check_rule(rule)` themselves.
+* **Event order.** Since the fork update (`chankan_precedes_pending_kan_dora`, Tenhou default true) the engine answers
+  chankan before revealing the pending dora, so slices end in `kakan` and nothing is deferred. VecEnv does not
+  expose that rule field, so the old `kakan, dora` slice cannot be produced by the engine any more; the deferral
+  stays for such streams and is tested on synthetic poll slices built from the real omniscient log
+  (`tests/mortal/test_mortal_parity.py::test_legacy_order_slice_defers_dora`, raw and arena delivery).

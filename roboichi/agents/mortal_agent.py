@@ -40,6 +40,7 @@ try:  # arena protocol (Apache-2.0 package roboichi.arena)
 except ImportError:  # pragma: no cover
     _Base = object
 
+PS_CLS = riichi.state.PlayerState
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_WEIGHTS_DIR = REPO / "mortal" / "mortal"
 
@@ -143,6 +144,11 @@ class MortalAgent(_Base):
         self.use_batch_encoder = use_batch_encoder
         self.strict = strict
         self.agari_guard = agari_guard
+        if agari_guard and not hasattr(PS_CLS, "rule_based_agari"):
+            raise RuntimeError("this libriichi build lacks PlayerState.rule_based_agari (needed for agari_guard=True);"
+                               " rebuild libriichi from this worktree (see roboichi/agents/README.md)")
+        if strict and not hasattr(PS_CLS, "legal_mask"):
+            raise RuntimeError("strict mode needs PlayerState.legal_mask; rebuild libriichi from this worktree")
         self._pending: dict = {}  # (game, seat) -> [json] dora events held back after a kakan (see _feed)
         self._rng = np.random.default_rng(seed)
         self._load()
@@ -169,9 +175,47 @@ class MortalAgent(_Base):
         self.brain.to(self.device)
         self.dqn.to(self.device)
 
-    @staticmethod
-    def check_rule(rule) -> None:
+    def check_rule(self, rule) -> None:
+        """Arena preflight hook (`roboichi.arena.agents.Agent.check_rule`)."""
         check_rule(rule)
+
+    def _check_unasked(self, touched, asked, poll_mode):
+        """Raw polls only (arena rows exist only for decisions): a controlled stream libriichi thinks can act while
+        the engine asked nothing is a parity violation (counted; strict mode raises)."""
+        for (g, s) in (touched if poll_mode else ()):
+            if (g, s) not in asked:
+                cans = self._states[(g, s)].last_cans
+                if cans.can_act:
+                    self.stats["lib_actable_not_asked"] += 1
+                    ex = self.stats["unasked_examples"]
+                    if len(ex) < self.log_examples:
+                        ex.append(self._example(g, s, None, 0, cans))
+                    if self.strict:
+                        raise MortalParityError("libriichi can act but the engine did not ask (game %d seat %d): %s"
+                                                % (g, s, ex[-1:]))
+        self.stats["checked_streams"] += len(touched)
+
+    def _forced_ok(self, g, s, kan_select, m_ours) -> bool:
+        """May the single-action shortcut be taken?  In strict mode the engine's mask must first equal libriichi's
+        (`PlayerState.legal_mask`, no observation encoding); otherwise (non-strict) it always may."""
+        if not self.strict:
+            return True
+        st = self._states.get((g, s))
+        if st is None:
+            raise RuntimeError(f"decision for game {g} seat {s} without a PlayerState")
+        cans = st.last_cans
+        if not cans.can_act:
+            self.stats["lib_cannot_act"] += 1
+            self._count_mismatch("lib_cannot_act", g, s, kan_select, m_ours, 0, cans)
+            raise MortalParityError(f"libriichi cannot act but the engine asked (singleton {_bits(m_ours)}, game {g} "
+                                    f"seat {s}); unsupported rule? see check_rule(). {self.stats['examples'][-1:]}")
+        m_lib = st.legal_mask(bool(kan_select))
+        if m_lib != m_ours:
+            self.stats["mask_disagree"] += 1
+            self._count_mismatch("forced", g, s, kan_select, m_ours, m_lib, cans)
+            raise MortalParityError("mask disagreement on a forced decision: %s" % self.stats["examples"][-1:])
+        self.stats["mask_agree"] += 1
+        return True
 
     def reset_stats(self):
         self.stats = {
@@ -310,22 +354,13 @@ class MortalAgent(_Base):
 
         out = np.full(n, -1, np.int16)
         if n == 0:
+            self._check_unasked(touched, set(), poll_mode)
             self.stats["t_total"] += time.perf_counter() - t_all
             return out
         gi = batch["game_idx"].tolist(); se = batch["seat"].tolist()
         masks = batch["mask"].tolist(); ksel = batch["kan_select"].tolist()
 
-        # streams the engine asks (for the "lib can act but engine does not ask" check)
-        asked = {(gi[i], se[i]) for i in range(n)}
-        for (g, s) in (touched if poll_mode else ()):
-            if (g, s) not in asked:
-                cans = self._states[(g, s)].last_cans
-                if cans.can_act:
-                    self.stats["lib_actable_not_asked"] += 1
-                    ex = self.stats["unasked_examples"]
-                    if len(ex) < self.log_examples:
-                        ex.append(self._example(g, s, None, 0, cans))
-        self.stats["checked_streams"] += len(touched)
+        self._check_unasked(touched, {(gi[i], se[i]) for i in range(n)}, poll_mode)
 
         rows, sts = [], []
         t0 = time.perf_counter()
@@ -337,7 +372,7 @@ class MortalAgent(_Base):
             m_ours = masks[i]
             if ksel[i]:
                 self.stats["kan_select"] += 1
-            if self.skip_forced and m_ours & (m_ours - 1) == 0:
+            if self.skip_forced and m_ours & (m_ours - 1) == 0 and self._forced_ok(g, s, ksel[i], m_ours):
                 out[i] = m_ours.bit_length() - 1
                 self.stats["forced_skipped"] += 1
                 continue
@@ -386,17 +421,21 @@ class MortalAgent(_Base):
                 for b in _bits(m_ours):
                     allowed[b] = True
                 qi = np.where(allowed, q[j], -np.inf)
-                if not np.isfinite(qi).any():
-                    m_lib = _mask_to_u64(mask_arr[j])
-                    if m_lib & m_ours == 0:
-                        self.stats["no_intersection"] += 1
-                        what = "disjoint legal masks"
-                    else:
-                        self.stats["nonfinite_q"] += 1
-                        what = "non-finite Q values"
+                m_lib = _mask_to_u64(mask_arr[j])
+                inter = np.zeros(ACTION_SPACE, bool)
+                for bit in _bits(m_ours & m_lib):
+                    inter[bit] = True
+                if not inter.any():
+                    self.stats["no_intersection"] += 1
                     if self.strict:
-                        raise MortalParityError(f"{what} (game {gi[i]} seat {se[i]} ours={_bits(m_ours)} "
-                                                f"lib={_bits(m_lib)})")
+                        raise MortalParityError(f"disjoint legal masks (game {gi[i]} seat {se[i]} "
+                                                f"ours={_bits(m_ours)} lib={_bits(m_lib)})")
+                    out[i] = self._fallback(m_ours)
+                elif not np.isfinite(q[j][inter]).all():
+                    self.stats["nonfinite_q"] += 1
+                    if self.strict:
+                        raise MortalParityError(f"non-finite Q on legal actions (game {gi[i]} seat {se[i]} "
+                                                f"legal={_bits(m_ours & m_lib)} q={q[j][inter].tolist()})")
                     out[i] = self._fallback(m_ours)
                 else:
                     out[i] = self._choose(qi, sts[j], bool(ksel[i]))
@@ -423,7 +462,8 @@ class MortalAgent(_Base):
             self.stats["agari_vetoed"] += 1
             q2 = qi.copy()
             q2[43] = np.finfo(np.float32).min
-            a = int(np.argmax(q2))
+            m = q2.max()
+            a = int(np.flatnonzero(q2 == m)[-1])  # Rust max_by(total_cmp): the LAST equal maximum
         return a
 
     @staticmethod
@@ -489,9 +529,10 @@ def _report_at_exit(agent: MortalAgent) -> None:
         st = agent.stats
         if st["decisions"]:
             print("[mortal_agent] decisions=%d encoded=%d forced_skipped=%d | substitutions: mask_disagree=%d "
-                  "lib_cannot_act=%d no_intersection=%d nonfinite_q=%d | agari_vetoed=%d"
+                  "lib_cannot_act=%d no_intersection=%d nonfinite_q=%d lib_actable_not_asked=%d | agari_vetoed=%d"
                   % (st["decisions"], st["encoded"], st["forced_skipped"], st["mask_disagree"], st["lib_cannot_act"],
-                     st["no_intersection"], st["nonfinite_q"], st["agari_vetoed"]), file=sys.stderr)
+                     st["no_intersection"], st["nonfinite_q"], st["lib_actable_not_asked"], st["agari_vetoed"]),
+                  file=sys.stderr)
     atexit.register(rep)
 
 
