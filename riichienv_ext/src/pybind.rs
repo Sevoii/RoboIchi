@@ -204,6 +204,7 @@ fn riichienv_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_events, m)?)?;
     m.add("ACTION_COUNT", codec::ACTION_COUNT)?;
     m.add("TILE_NONE", codec::TILE_NONE)?;
+    crate::pybind_vecenv::register(m)?;
     let _ = events::EV_START_GAME; // (module re-exports constants only in Rust)
     Ok(())
 }
