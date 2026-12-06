@@ -219,7 +219,7 @@ AGENTS: Dict[str, Callable[[], Agent]] = {
 
 def make_agent(spec) -> Agent:
     """`spec` is an Agent instance, a callable batch -> actions (wrapped), a name from ``AGENTS`` or
-    ``'module:callable'`` (a factory returning an agent)."""
+    ``'module:callable'`` (a factory returning an agent). Wrapped callables may provide ``check_rule(rule)``."""
     if isinstance(spec, Agent):
         return spec
     if callable(spec):
@@ -227,6 +227,9 @@ def make_agent(spec) -> Agent:
         w.name = getattr(spec, "__name__", "callable")
         w.needs_events = bool(getattr(spec, "needs_events", True))
         w.act = spec  # type: ignore[method-assign]
+        check_rule = getattr(spec, "check_rule", None)
+        if callable(check_rule):
+            w.check_rule = check_rule  # type: ignore[method-assign]
         return w
     if spec in AGENTS:
         return AGENTS[spec]()

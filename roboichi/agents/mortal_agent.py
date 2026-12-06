@@ -175,7 +175,8 @@ class MortalAgent(_Base):
         self.brain.to(self.device)
         self.dqn.to(self.device)
 
-    def check_rule(self, rule) -> None:
+    @staticmethod
+    def check_rule(rule) -> None:
         """Arena preflight hook (`roboichi.arena.agents.Agent.check_rule`)."""
         check_rule(rule)
 
@@ -463,7 +464,13 @@ class MortalAgent(_Base):
             q2 = qi.copy()
             q2[43] = np.finfo(np.float32).min
             m = q2.max()
-            a = int(np.flatnonzero(q2 == m)[-1])  # Rust max_by(total_cmp): the LAST equal maximum
+            best = np.flatnonzero(q2 == m)
+            # Scores are finite or -inf. Rust total_cmp also distinguishes signed zeros.
+            if m == 0:
+                positive_zeros = best[~np.signbit(q2[best])]
+                if positive_zeros.size:
+                    best = positive_zeros
+            a = int(best[-1])  # Rust max_by takes the last equal maximum.
         return a
 
     @staticmethod
