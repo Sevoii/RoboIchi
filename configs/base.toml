@@ -5,7 +5,7 @@ preset = "base"
 
 [data]
 tokens_per_batch = 16384
-num_workers = 6
+num_workers = 4
 
 [optim]
 lr_adamw = 5e-4
@@ -16,3 +16,7 @@ max_steps = 100000
 tokens_per_step = 262144
 eval_every = 1000
 ckpt_every = 1000
+
+# [system]  (defaults shown) keep the PC usable while training
+# low_priority = true   # BELOW_NORMAL priority (Windows) / nice 10 (Linux), trainer and loader workers
+# torch_threads = 4     # trainer torch threads; loader workers use 1

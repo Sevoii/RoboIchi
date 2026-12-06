@@ -5,10 +5,14 @@ preset = "proxy"
 
 [data]
 tokens_per_batch = 32768
-num_workers = 6
+num_workers = 4
 
 [train]
 max_steps = 2000
 tokens_per_step = 131072
 eval_every = 250
 ckpt_every = 250
+
+# [system]  (defaults shown) keep the PC usable while training
+# low_priority = true
+# torch_threads = 4

@@ -16,6 +16,7 @@ import random
 import re
 import time
 import tomllib
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
@@ -27,6 +28,51 @@ from roboichi.data.pretrain import PretrainDataset, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE  # 64-bit pseudo-handle: default int restype would truncate it
+    k.SetPriorityClass.argtypes = k.GetPriorityClass.argtypes = None
+    k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.GetPriorityClass.argtypes = [wintypes.HANDLE]
+    return k, k.GetCurrentProcess()
+
+
+def _set_low_priority():
+    """Below-normal priority for this process (children inherit it on Windows; set again in workers anyway)."""
+    if os.name == "nt":
+        k, h = _kernel32()
+        k.SetPriorityClass(h, 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        os.nice(10)
+
+
+def _get_priority_class():
+    if os.name != "nt":
+        return os.nice(0)
+    k, h = _kernel32()
+    return k.GetPriorityClass(h)
+
+
+def worker_init(worker_id, low_priority=True):
+    """DataLoader worker: 1 torch thread, optional low priority (module-level so it pickles under spawn)."""
+    torch.set_num_threads(1)
+    if low_priority:
+        _set_low_priority()
+
+
+def apply_system_limits(sys_cfg):
+    """Apply ``system.*`` (low_priority, torch_threads) to the main process; returns the worker_init_fn to use."""
+    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(k, str(max(1, int(sys_cfg["torch_threads"]))))
+    if sys_cfg["torch_threads"]:
+        torch.set_num_threads(int(sys_cfg["torch_threads"]))
+    if sys_cfg["low_priority"]:
+        _set_low_priority()
+    return partial(worker_init, low_priority=bool(sys_cfg["low_priority"]))
 
 
 def repo_root():
@@ -57,6 +103,9 @@ DEFAULTS = {
     "optim": {"lr_adamw": 1e-3, "lr_muon": 1e-3, "wd_adamw": 0.01, "wd_muon": 0.01, "betas": [0.9, 0.95],
               "muon_momentum": 0.95, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
               "min_lr_ratio": 0.1, "decay_frac": 0.2},
+    # system: low_priority -> BELOW_NORMAL (Windows) / nice 10 (Linux) for trainer + loader workers;
+    # torch_threads -> torch.set_num_threads in the trainer (loader workers always use 1; 0 = leave torch default).
+    "system": {"low_priority": True, "torch_threads": 4},
     "train": {"max_steps": 1000, "tokens_per_step": 131072, "eval_every": 500, "ckpt_every": 500, "keep_last": 3,
               "log_every": 10, "amp": "auto", "compile": False, "device": "auto", "seed": 0, "max_minutes": 0.0},
 }
@@ -173,6 +222,7 @@ class Trainer:
         t, o = cfg["train"], cfg["optim"]
         self.device = torch.device(device or (("cuda" if torch.cuda.is_available() else "cpu")
                                               if t["device"] == "auto" else t["device"]))
+        self.worker_init_fn = apply_system_limits(cfg["system"])
         torch.manual_seed(t["seed"])
         np.random.seed(t["seed"])
         random.seed(t["seed"])
@@ -242,7 +292,7 @@ class Trainer:
                              history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
                              epoch=epoch)
         loader = make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
-                             pin_memory=self.device.type == "cuda")
+                             pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn)
         # Dedicated generator: creating the iterator must not consume (or depend on) the global torch RNG.
         loader.generator = torch.Generator().manual_seed(self.cfg["train"]["seed"] * 1_000_003 + epoch)
         return iter(loader)
