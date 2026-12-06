@@ -7,13 +7,16 @@ class MortalAgent:
         self.player_id = player_id
         self.model = riichi.mjai.Bot(engine, player_id)
 
-    def act(self, obs) -> Action:
+    def act(self, obs, can_act=True) -> Action:
         resp = None
         for event in obs.new_events():
-            resp = self.model.react(event)
+            resp = self.model.react(event, can_act=can_act)
 
         action = obs.select_action_from_mjai(resp)
-        assert action is not None, "Mortal must return a legal action"
+
+        if can_act:
+            assert action is not None, "Mortal must return a legal action"
+
         return action
 
 

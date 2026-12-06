@@ -34,3 +34,10 @@ data/
 
 # Third-party clones
 third_party/
+
+reports/
+research_notes/
+
+# Sample DB extracts and Python caches
+db/*.db
+__pycache__/
