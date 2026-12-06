@@ -56,3 +56,8 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
 
 ## Progress
 - 2026-12-06: plan v1.
+- 2026-12-06: S+M done (Sonnet). GPU already ~96% busy on base (~12-13 TFLOPS, ~50% of matmul peak); grouped-GEMM
+  MoE + sync-free logging: proxy 74.7k -> 81.3k tok/s, base 23.1k -> 24.2k (16k tok/batch, 6.9 GB). Triton/inductor
+  est. +25-35% base (user decision). Day limits (below-normal priority, 4 threads, 4 workers) cost ~0. Bias balancing
+  needs u ~0.01-0.02 (1e-3 too slow from the skewed init). Codex review: 2 high (empty-expert Muon updates, bias on
+  skipped steps) + mediums fixed; 45 tests pass on GPU. Merged to master. Next: T sweeps (daytime limits).
