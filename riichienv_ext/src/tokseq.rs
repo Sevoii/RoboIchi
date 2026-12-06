@@ -120,6 +120,8 @@ pub struct Output {
     pub aux_outcome: Vec<u8>,
     /// number of rounds dropped from the front
     pub dropped_rounds: usize,
+    /// `position in this output = position in the full sequence - pos_shift` (decision positions of kept tokens)
+    pub pos_shift: usize,
 }
 
 #[inline]
@@ -175,7 +177,7 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
     }
     idx.extend(start..n_all);
     let l = idx.len();
-    let mut out = Output { len: l, dropped_rounds: r0, ..Default::default() };
+    let mut out = Output { len: l, dropped_rounds: r0, pos_shift: if truncated { start - 1 } else { 0 }, ..Default::default() };
     out.kind.reserve(l);
     out.hand.resize(l * HAND_N, 0);
     out.reveal.resize(l * HAND_N, 0);

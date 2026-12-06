@@ -343,7 +343,7 @@ fn f16_array<'py>(py: Python<'py>, bits: Vec<u16>, shape: &[usize]) -> PyResult<
     a.call_method1("view", ("float16",))
 }
 
-fn output_to_dict<'py>(py: Python<'py>, o: Output, aux: bool) -> PyResult<Bound<'py, PyDict>> {
+pub(crate) fn output_to_dict<'py>(py: Python<'py>, o: Output, aux: bool) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     let l = o.len;
     d.set_item("kind", PyArray1::from_vec(py, o.kind))?;
@@ -375,6 +375,7 @@ fn output_to_dict<'py>(py: Python<'py>, o: Output, aux: bool) -> PyResult<Bound<
         d.set_item("aux_outcome", PyArray1::from_vec(py, o.aux_outcome))?;
     }
     d.set_item("n_dropped_rounds", PyArray1::from_vec(py, vec![o.dropped_rounds as i64]))?;
+    d.set_item("pos_shift", PyArray1::from_vec(py, vec![o.pos_shift as i64]))?;
     Ok(d)
 }
 
@@ -388,7 +389,7 @@ fn splitmix(state: &mut u64) -> u64 {
 
 const PERMS: [[u8; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 
-fn parse_perm(p: Option<&Bound<'_, PyAny>>, rng: &mut u64) -> PyResult<Option<[u8; 3]>> {
+pub(crate) fn parse_perm(p: Option<&Bound<'_, PyAny>>, rng: &mut u64) -> PyResult<Option<[u8; 3]>> {
     let Some(p) = p else { return Ok(None) };
     if p.is_none() {
         return Ok(None);
@@ -710,6 +711,8 @@ fn riichienv_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("KINDS", kinds)?;
     m.add("ACTION_COUNT", codec::ACTION_COUNT)?;
     m.add("TILE_NONE", codec::TILE_NONE)?;
+    crate::pybind_vecenv::register(m)?;
+    crate::pybind_live::register(m)?;
     let _ = events::EV_START_GAME; // (module re-exports constants only in Rust)
     Ok(())
 }
