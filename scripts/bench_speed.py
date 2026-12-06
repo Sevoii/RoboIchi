@@ -14,7 +14,8 @@ import torch
 
 from roboichi.train.pretrain import Trainer, load_config
 
-CACHE = Path("C:/Users/a/PycharmProjects/RoboIchi/runs/bench_cache")
+REPO = Path(__file__).resolve().parents[1]
+CACHE = REPO / "runs/bench_cache"
 
 
 def get_batches(tpb, n, cfg):
@@ -24,7 +25,7 @@ def get_batches(tpb, n, cfg):
         return torch.load(p, weights_only=False)
     from roboichi.data.pretrain import PretrainDataset, make_loader
     d = cfg["data"]
-    ds = PretrainDataset(Path("C:/Users/a/PycharmProjects/RoboIchi/data/index/games.npz"), "train", seat="random",
+    ds = PretrainDataset(REPO / "data/index/games.npz", "train", seat="random",
                          suit_perm="random", history_dropout=0.15, max_len=2048, seed=0)
     ld = make_loader(ds, tpb, 6, 64, 128, pin_memory=False)
     ld.generator = torch.Generator().manual_seed(0)
@@ -40,6 +41,7 @@ def main():
     ap.add_argument("--tps", type=int, default=0, help="tokens per step (default 4 microbatches)")
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--nbatch", type=int, default=24)
+    ap.add_argument("--warmup", type=int, default=2, help="untimed steps (use more with compile)")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--losses", action="store_true")
     ap.add_argument("--set", action="append", default=[])
@@ -47,7 +49,7 @@ def main():
     a = ap.parse_args()
     tps = a.tps or a.tpb * 4
     cfg = load_config(None, [f"model.preset={json.dumps(a.preset)}", f"train.tokens_per_step={tps}",
-                             f"data.tokens_per_batch={a.tpb}", "runs_dir=C:/Users/a/PycharmProjects/RoboIchi/runs",
+                             f"data.tokens_per_batch={a.tpb}", f"runs_dir={(REPO / 'runs').as_posix()}",
                              f"name=bench_{a.preset}", *a.set])
     batches = get_batches(a.tpb, a.nbatch, cfg)
     pin = [{k: v.pin_memory() for k, v in b.items()} for b in batches]
@@ -73,7 +75,7 @@ def main():
         gn = torch.nn.utils.clip_grad_norm_(tr.model.parameters(), 1e9)
         print("TRAIN_LOSS", float(loss), "GRADNORM", float(gn))
         tr.model.zero_grad()
-    for _ in range(2):  # warmup
+    for _ in range(a.warmup):  # warmup (compile happens here)
         tr.train_step()
     torch.cuda.reset_peak_memory_stats()
     times = []
