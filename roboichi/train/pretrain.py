@@ -194,9 +194,17 @@ class Trainer:
         self.step = self.epoch = self.batch_in_epoch = self.attempts = 0
         self.best_val = float("inf")
         self._skip = 0
+        self._index_id = None
         self.train_factory = train_factory
         self._val = val_batches
         self.stream = None
+        for key in ("tokens_per_step",):
+            v = cfg["train"][key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"train.{key} must be a positive integer, got {v!r}")
+        v = cfg["data"]["tokens_per_batch"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ValueError(f"data.tokens_per_batch must be a positive integer, got {v!r}")
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = self.run_dir / "metrics.jsonl"
         self.tb = None
@@ -210,6 +218,23 @@ class Trainer:
     def _index_path(self):
         p = self.cfg["data"]["index_path"]
         return Path(p) if p else default_data_root() / "index" / "games.npz"
+
+    def index_identity(self):
+        """Resolved training index path + sha256 of the arrays that define the stream (not file mtime/bytes)."""
+        if self.train_factory is not None:
+            return None  # injected batches (tests): no dataset
+        if self._index_id is None:
+            import hashlib
+            from roboichi.data.index import load_index
+            path = self._index_path().resolve()
+            idx = load_index(path)
+            h = hashlib.sha256()
+            for k in ("shard", "local", "keep", "split"):
+                h.update(np.ascontiguousarray(idx[k]).tobytes())
+            h.update("\0".join(map(str, idx["shards"])).encode())
+            h.update(str(idx["shards_dir"]).encode())
+            self._index_id = {"path": str(path), "sha256": h.hexdigest()}
+        return self._index_id
 
     def _default_train_factory(self, epoch):
         d = self.cfg["data"]
@@ -264,12 +289,12 @@ class Trainer:
             self.stream = self._micro_batches()
         for opt in self.opts.values():
             opt.zero_grad(set_to_none=True)
+        t0 = time.time()  # end-to-end: includes window collection and denominators
         window, tokens = self._window()
         denoms = {}
         for b in window:
             denoms = add_denoms(denoms, denominators(b))
         acc, padded = {}, sum(b["attention_mask"].numel() for b in window)
-        t0 = time.time()
         for b in window:
             b = to_device(b, self.device)
             with self._autocast():
@@ -361,7 +386,8 @@ class Trainer:
         return {"model": self.model.state_dict(), "opts": {k: v.state_dict() for k, v in self.opts.items()},
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
-                "best_val": self.best_val, "rng": rng_state(), "config": self.cfg}
+                "best_val": self.best_val, "rng": rng_state(), "config": self.cfg,
+                "index": self.index_identity()}
 
     def save(self, best=False):
         path = self.run_dir / f"ckpt_{self.step:08d}.pt"
@@ -381,16 +407,19 @@ class Trainer:
                             "pad_to_multiple", "bucket_size", "train_split"),
                    "train": ("seed", "tokens_per_step")}
 
-    def check_stream_config(self, saved):
+    def check_stream_config(self, saved, saved_index=None):
         """The saved (epoch, batch offset) only identifies the same batches under the same stream settings."""
         bad = [f"{sec}.{k}: saved {saved[sec][k]!r} != current {self.cfg[sec][k]!r}"
                for sec, keys in self.STREAM_KEYS.items() for k in keys if saved[sec][k] != self.cfg[sec][k]]
         if bad:
             raise ValueError("cannot resume: data-stream settings changed: " + "; ".join(bad))
+        mine = self.index_identity()
+        if mine is not None and saved_index != mine:
+            raise ValueError(f"cannot resume: dataset index changed: saved {saved_index!r} != current {mine!r}")
 
     def load(self, path):
         s = torch.load(path, map_location="cpu", weights_only=False)
-        self.check_stream_config(s["config"])
+        self.check_stream_config(s["config"], s.get("index"))
         self.model.load_state_dict(s["model"])
         for k, v in self.opts.items():
             v.load_state_dict(s["opts"][k])
@@ -425,14 +454,18 @@ class Trainer:
               f"tokens/step={t['tokens_per_step']} device={self.device} amp={self.amp_dtype}", flush=True)
         while self.step < t["max_steps"]:
             rec = self.train_step()
+            timed_out = bool(t["max_minutes"]) and time.time() - start > 60 * t["max_minutes"]
             if rec["skipped"]:
                 self.log(rec)
+                if timed_out:  # skipped attempts must still honour the wall-clock limit
+                    self.save()
+                    break
                 continue
             if self.step % t["log_every"] == 0 or self.step == 1:
                 self.log(rec)
                 print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f} "
                       f"gn {rec['grad_norm']:.2f} {rec['tokens_per_s']/1e3:.1f}k tok/s", flush=True)
-            last = self.step >= t["max_steps"] or (t["max_minutes"] and time.time() - start > 60 * t["max_minutes"])
+            last = self.step >= t["max_steps"] or timed_out
             best = False
             if self.step % t["eval_every"] == 0 or last:
                 ev = {"step": self.step, **self.evaluate()}

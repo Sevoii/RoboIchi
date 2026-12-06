@@ -307,3 +307,51 @@ def test_midepoch_resume_real_loader_with_dropout(tmp_path, sample_index):
     bad["train"]["seed"] = 5
     with pytest.raises(ValueError, match="seed"):
         make("c", bad).load(ck)
+
+
+def test_resume_rejects_changed_index(tmp_path, sample_index):
+    import shutil
+    import numpy as np
+    from roboichi.data.index import load_index
+    cfg = _cfg(tmp_path)
+    cfg["data"].update(index_path=str(sample_index), max_len=256, num_workers=0, bucket_size=4)
+    a = Trainer(copy.deepcopy(cfg), tmp_path / "a", val_batches=[])
+    a.train_step()
+    ck = a.save()
+    Trainer(copy.deepcopy(cfg), tmp_path / "ok", val_batches=[]).load(ck)  # same index: fine
+    other = tmp_path / "other" / "games.npz"  # same content elsewhere: path differs
+    other.parent.mkdir()
+    shutil.copy(sample_index, other)
+    c2 = copy.deepcopy(cfg)
+    c2["data"]["index_path"] = str(other)
+    with pytest.raises(ValueError, match="index"):
+        Trainer(c2, tmp_path / "b", val_batches=[]).load(ck)
+    idx = dict(load_index(sample_index))  # rebuilt in place: identity differs
+    keep = idx["keep"].copy()
+    keep[np.flatnonzero(keep)[0]] = False
+    np.savez(sample_index, **dict(idx, keep=keep))
+    try:
+        with pytest.raises(ValueError, match="index"):
+            Trainer(copy.deepcopy(cfg), tmp_path / "c", val_batches=[]).load(ck)
+    finally:
+        np.savez(sample_index, **idx)
+
+
+def test_max_minutes_honoured_when_all_updates_skipped(tmp_path, small_batches, monkeypatch):
+    cfg = _cfg(tmp_path)
+    cfg["train"].update(max_minutes=1e-6, max_steps=1000)
+    t = Trainer(cfg, tmp_path / "m", train_factory=lambda e: iter(small_batches), val_batches=[])
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **k: torch.tensor(float("inf")))
+    t.run()  # must terminate
+    assert t.step == 0 and t.attempts >= 1
+    assert t.latest() is not None
+
+
+@pytest.mark.parametrize("key,val", [("train.tokens_per_step", 0), ("train.tokens_per_step", -5),
+                                     ("train.tokens_per_step", 1.5), ("data.tokens_per_batch", 0)])
+def test_token_budgets_validated(tmp_path, key, val):
+    cfg = _cfg(tmp_path)
+    sec, k = key.split(".")
+    cfg[sec][k] = val
+    with pytest.raises(ValueError, match=k):
+        Trainer(cfg, tmp_path / "v", train_factory=lambda e: iter([]), val_batches=[])

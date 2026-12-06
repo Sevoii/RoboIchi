@@ -2,6 +2,11 @@
 """M4: pretraining loss.
 
 L = sum(w * CE_policy)/sum(w) + sum_k w_k L_aux_k + w_lb L_balance + w_z L_z   (+ w_q * L_q, off by default)
+
+Accumulation: with ``denoms`` summed over a window, the policy / aux / z terms of a window equal those of one
+combined batch. The Switch load-balance term is NOT additive (a product of per-batch routing fractions and mean
+probabilities): over a window it is the token-weighted mean of per-micro-batch penalties, so combined-batch
+equivalence holds only with w_lb = 0.
 """
 
 from dataclasses import dataclass
