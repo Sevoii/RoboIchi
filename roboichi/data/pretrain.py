@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from bot.shard_dataset import Shard
 from riichienv_ext import ACTION_COUNT, tokenize_game
-from .index import SPLITS, load_index
+from .index import SPLITS, load_index, shards_root
 
 PAD_KIND = 255
 TOKEN_FIELDS = ("kind", "actor", "target", "tile", "tile2", "sub", "round_idx", "turn",
@@ -70,7 +70,7 @@ class PretrainDataset(IterableDataset):
         if shuffle_buffer < 0 or seed < 0 or epoch < 0 or max_len < 1 or not 0 <= history_dropout <= 1:
             raise ValueError("Invalid seed, epoch, shuffle buffer, max length, or dropout")
         index = load_index(index_path)
-        self.root = Path(str(index["shards_dir"]))
+        self.root = shards_root(index, index_path)
         selected = index["keep"] & (index["split"] == SPLITS[split])
         shard_ids = index["shard"][selected]
         locals_ = index["local"][selected]

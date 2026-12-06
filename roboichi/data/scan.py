@@ -11,7 +11,7 @@ from time import perf_counter
 import numpy as np
 
 from bot.shard_dataset import Shard
-from .index import DATA_ROOT, SPLITS, load_index, split_counts, write_atomic, write_json
+from .index import DATA_ROOT, SPLITS, load_index, shards_root, split_counts, write_atomic, write_json
 
 CLASSES = ("FORCED", "ALL_LAST", "CALL", "RIICHI", "PUSH_FOLD", "NEAR_TENPAI", "EXTRA")
 HISTOGRAMS = ("player_game", "player_round", "omniscient_game", "omniscient_round",
@@ -71,7 +71,7 @@ def scan_index(index_path, workers=1, limit_shards=None):
     index_path = Path(index_path)
     index = load_index(index_path)
     selected = index["keep"] & (index["shard"] < (limit_shards or len(index["shards"])))
-    root = Path(str(index["shards_dir"]))
+    root = shards_root(index, index_path)
     tasks = []
     for shard_id, name in enumerate(index["shards"][:limit_shards]):
         rows = selected & (index["shard"] == shard_id)

@@ -91,6 +91,20 @@ def build_index(shards_dir, index_dir):
     return stats
 
 
+def shards_root(index, index_path):
+    """Shard directory for an index: the recorded path if it exists, else `<index dir>/../shards`.
+
+    The index stores the absolute path it was built from (e.g. a Windows path); the fallback lets the same index
+    work after copying `data/` elsewhere (WSL, a rented box)."""
+    recorded = Path(str(index["shards_dir"]))
+    if recorded.is_dir():
+        return recorded
+    fallback = Path(index_path).resolve().parent.parent / "shards"
+    if fallback.is_dir():
+        return fallback
+    raise FileNotFoundError(f"shards not found at {recorded} or {fallback}")
+
+
 def save_index(index_dir, index, stats):
     keep = index["keep"]
     stats.update(kept_games=int(keep.sum()), games_per_split=split_counts(index["split"][keep]))
