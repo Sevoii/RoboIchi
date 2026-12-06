@@ -8,7 +8,7 @@ use crate::{tu8, tuz};
 use std::num::NonZeroUsize;
 
 use ndarray::prelude::*;
-use numpy::{PyArray1, PyArray2};
+use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 
 const SELF_KAWA_ITEM_CHANNELS: usize = 4;
@@ -852,4 +852,39 @@ impl PlayerState {
     pub fn encode_obs(&self, version: u32, at_kan_select: bool) -> (Array2<f32>, Array1<bool>) {
         ObsEncoderContext::new(self, version, at_kan_select).encode_obs()
     }
+}
+
+/// Encodes many states at once on the rayon pool with the GIL released.
+/// Returns `(obs[B, C, 34], mask[B, ACTION_SPACE])`; `at_kan_select` has one flag per state.
+#[pyfunction]
+#[pyo3(name = "encode_obs_batch")]
+pub fn encode_obs_batch_py<'py>(
+    py: Python<'py>,
+    states: Vec<PyRef<'py, PlayerState>>,
+    version: u32,
+    at_kan_select: Vec<bool>,
+) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyArray2<bool>>)> {
+    use rayon::prelude::*;
+    if states.len() != at_kan_select.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "states and at_kan_select must have the same length",
+        ));
+    }
+    let refs: Vec<&PlayerState> = states.iter().map(|s| &**s).collect();
+    let flags = &at_kan_select;
+    let encoded: Vec<(Array2<f32>, Array1<bool>)> = py.allow_threads(|| {
+        refs.par_iter()
+            .zip(flags.par_iter())
+            .map(|(st, &k)| st.encode_obs(version, k))
+            .collect()
+    });
+    let (c, _) = obs_shape(version);
+    let n = encoded.len();
+    let mut obs = Array3::<f32>::zeros((n, c, 34));
+    let mut mask = Array2::<bool>::default((n, ACTION_SPACE));
+    for (i, (o, m)) in encoded.iter().enumerate() {
+        obs.index_axis_mut(Axis(0), i).assign(o);
+        mask.index_axis_mut(Axis(0), i).assign(m);
+    }
+    Ok((PyArray3::from_owned_array(py, obs), PyArray2::from_owned_array(py, mask)))
 }
