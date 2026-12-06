@@ -39,7 +39,10 @@ class Attention(nn.Module):
         k = k.view(B, L, self.kv, self.hd).transpose(1, 2)
         v = v.view(B, L, self.kv, self.hd).transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=self.kv != self.h)
+        if self.kv != self.h:  # expand KV groups explicitly: enable_gqa falls off the fused kernels on some builds
+            rep = self.h // self.kv
+            k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         return self.o(y.transpose(1, 2).reshape(B, L, -1))
 
 
