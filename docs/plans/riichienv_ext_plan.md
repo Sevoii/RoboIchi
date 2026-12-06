@@ -300,3 +300,6 @@ C uses A's seeding API; E uses C (+F optionally); H uses C's poll/step format.
   PlayerState JSON; README still says MortalAgent.check_rule (now instance method; use mortal_agent.check_rule).
   Note: libriichi must be rebuilt from ext/integration (maturin develop --release -m libriichi/Cargo.toml) to get
   encode_obs_batch / rule_based_agari / legal_mask.
+- 2026-12-06: WP-H follow-ups (8ba33df, Codex Sol): arena forwards callable check_rule; +0/-0 tie-break matches native;
+  PlayerState JSON hidden-tile test; class-level MortalAgent.check_rule. 46 mortal+arena tests pass. Merged to master.
+  WP-G extras on hold.
