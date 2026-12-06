@@ -28,6 +28,7 @@ from roboichi.data.index import DATA_ROOT
 from roboichi.data.pretrain import PretrainDataset, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
+from roboichi.train.moe_spec import SpecCounts
 from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss
 
 
@@ -117,7 +118,9 @@ DEFAULTS = {
     # bias_update = u in b_i += u*sign(mean_load - load_i); jitter_steps/jitter_eps = router-input noise early on;
     # revive_below > 0 = copy the busiest expert into any expert whose share over the last log window is below it
     # (after optim.warmup_steps); warn_below = log warning threshold on per-expert token share.
-    "moe": {"balance": "loss", "bias_update": 1e-3, "jitter_steps": 0, "jitter_eps": 0.01,
+    # router_optimizer "muon" | "adamw" (which optimizer owns the router weights); router_lr_mult scales the router
+    # group's LR; router_wd (null = the owning optimizer's normal wd). Specialization levers: these + loss.w_lb / loss.w_z.
+    "moe": {"router_optimizer": "muon", "router_lr_mult": 1.0, "router_wd": None, "balance": "loss", "bias_update": 1e-3, "jitter_steps": 0, "jitter_eps": 0.01,
             "revive_below": 0.0, "revive_noise": 0.01, "warn_below": 0.02},
     "system": {"low_priority": True, "torch_threads": 4},
     "train": {"max_steps": 1000, "tokens_per_step": 131072, "eval_every": 500, "ckpt_every": 500, "keep_last": 3,
@@ -182,10 +185,18 @@ def lr_scale(step, o, total):
     raise ValueError(f"unknown schedule {o['schedule']}")
 
 
-def build_optimizers(model, o):
-    muon, adam_decay, adam_nodecay = [], [], []
+def build_optimizers(model, o, moe=None):
+    moe = moe or {}
+    r_opt, r_mult, r_wd = moe.get("router_optimizer", "muon"), moe.get("router_lr_mult", 1.0), moe.get("router_wd")
+    if r_opt not in ("muon", "adamw"):
+        raise ValueError(f"moe.router_optimizer must be 'muon' or 'adamw', got {r_opt!r}")
+    split = r_opt == "adamw" or r_mult != 1.0 or r_wd is not None  # default: router stays in the plain Muon group
+    muon, adam_decay, adam_nodecay, router = [], [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
+            continue
+        if split and name.startswith("backbone.core") and name.endswith("ffn.router.weight"):
+            router.append(p)
             continue
         in_block = name.startswith(("backbone.prelude", "backbone.core", "backbone.coda"))
         if in_block and p.ndim == 2:
@@ -195,12 +206,19 @@ def build_optimizers(model, o):
         else:
             adam_nodecay.append(p)    # embeddings, norms, biases, loop/meld-slot params
     opts = {}
+    groups = [{"params": adam_decay, "weight_decay": o["wd_adamw"]}, {"params": adam_nodecay, "weight_decay": 0.0}]
+    if router and r_opt == "adamw":
+        groups.append({"params": router, "lr": o["lr_adamw"] * r_mult,
+                       "weight_decay": o["wd_adamw"] if r_wd is None else r_wd})
+    elif router:
+        muon_groups = [{"params": muon}] if muon else []
+        muon_groups.append({"params": router, "lr": o["lr_muon"] * r_mult,
+                            "weight_decay": o["wd_muon"] if r_wd is None else r_wd})
+        muon = muon_groups
     if muon:
         opts["muon"] = torch.optim.Muon(muon, lr=o["lr_muon"], weight_decay=o["wd_muon"],
                                         momentum=o["muon_momentum"], adjust_lr_fn="match_rms_adamw")
-    opts["adamw"] = torch.optim.AdamW(
-        [{"params": adam_decay, "weight_decay": o["wd_adamw"]}, {"params": adam_nodecay, "weight_decay": 0.0}],
-        lr=o["lr_adamw"], betas=tuple(o["betas"]))
+    opts["adamw"] = torch.optim.AdamW(groups, lr=o["lr_adamw"], betas=tuple(o["betas"]))
     return opts
 
 
@@ -261,7 +279,7 @@ class Trainer:
         if cfg["moe"]["balance"] == "bias":
             self.lcfg.w_lb = 0.0  # the bias replaces the Switch loss; z-loss stays
         self._win = None  # pending revival/warning window: [valid tokens [n_core], assignments [n_core, E]]
-        self.opts = build_optimizers(self.model, o)
+        self.opts = build_optimizers(self.model, o, cfg["moe"])
         sched = lambda s: lr_scale(s, o, t["max_steps"])  # noqa: E731
         self.scheds = {k: torch.optim.lr_scheduler.LambdaLR(v, sched) for k, v in self.opts.items()}
         amp = t["amp"]
@@ -478,6 +496,7 @@ class Trainer:
         S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0, "kan_forced": 0,
              "wt_n": np.zeros(3), "wt_c": np.zeros(3), "bit_n": np.zeros(n_cls), "bit_c": np.zeros(n_cls)}
         terms_sum, nb, mc = {}, 0, None
+        spec = SpecCounts(self.mcfg.n_core, self.mcfg.n_experts, self.device)
         for cpu in self.val_batches():
             b = to_device(cpu, self.device)
             with self._autocast():
@@ -503,6 +522,7 @@ class Trainer:
             for k, v in terms.items():
                 terms_sum[k] = terms_sum.get(k, 0.0) + float(v)
             part = [out[k].float().cpu() for k in MOE_KEYS[:4]]
+            spec.add(out, b)
             mc = part if mc is None else [m + p for m, p in zip(mc, part)]
             nb += 1
         div = lambda a, b: float(a / b) if b else None  # noqa: E731
@@ -523,6 +543,7 @@ class Trainer:
             rec["val/router_ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
             rec["val/router_ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
             self.warn_shares(sm["share"], "val")
+            rec.update(spec.result())
         self.model.train()
         return rec
 

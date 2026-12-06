@@ -26,3 +26,13 @@ ckpt_every = 250
 # revive_below = 0.0     # >0: expert with a smaller share over the last log window gets the busiest expert's weights
 # revive_noise = 0.01
 # warn_below = 0.02      # log a warning when a per-expert token share falls below this
+
+# Specialization levers (defaults shown; defaults reproduce the previous behaviour). All overridable with --set, e.g.
+#   --set moe.router_optimizer='"adamw"' --set moe.router_lr_mult=0.5 --set moe.router_wd=0.0 --set loss.w_lb=0.002
+# [moe]
+# router_optimizer = "muon"  # "muon" | "adamw": which optimizer owns the router weights
+# router_lr_mult = 1.0       # router group LR multiplier (on lr_muon / lr_adamw, whichever owns it)
+# router_wd = 0.01           # router weight decay (omit = the owning optimizer's wd_muon / wd_adamw)
+# [loss]
+# w_lb = 0.01                # Switch balance loss weight (lower -> sharper per-token routing; forced 0 if moe.balance="bias")
+# w_z = 0.001                # router z-loss weight

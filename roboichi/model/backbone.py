@@ -133,7 +133,7 @@ class MoEFFN(nn.Module):
         r[e].copy_(r[src] + noise * r[src].std() * torch.randn_like(r[src]))
 
     def forward(self, x, ids=None, valid=None):
-        """Returns (out, ids, stats). ``stats`` = (lb, z, valid_n, assign[E], psum[E], ent_sum, rows[E]) the first time
+        """Returns (out, ids, stats). ``stats`` = (lb, z, valid_n, assign[E], psum[E], ent_sum, rows[E], gate_sum) the first time
         a given ``ids`` tensor is seen (the routing decision, or the supplied forced ids); zeros when the routing is
         reused by a later loop. lb / z (aux losses) exist only for fresh routing. assign / psum / ent_sum are summed
         over valid tokens so that windows aggregate exactly; rows counts every dispatched row (padding included)."""
@@ -157,7 +157,7 @@ class MoEFFN(nn.Module):
         routed = self._grouped(flat, route) if self._use_grouped(flat) else self._looped(flat, route)
         out = self.shared(flat) + gate.to(routed.dtype) * routed
         z0 = flat.new_zeros((), dtype=torch.float32)
-        stats = (z0, z0, z0, *(torch.zeros(self.n, device=x.device),) * 2, z0, torch.zeros(self.n, device=x.device))
+        stats = (z0, z0, z0, *(torch.zeros(self.n, device=x.device),) * 2, z0, torch.zeros(self.n, device=x.device), z0)
         if cached is None:
             v = torch.ones_like(gate[:, 0]) if valid is None else valid.reshape(-1).float()
             n = v.sum()
@@ -170,7 +170,7 @@ class MoEFFN(nn.Module):
             with torch.no_grad():
                 p = probs.detach()
                 ent_sum = (-(p * logits.detach().log_softmax(-1)).sum(-1) * v).sum()
-                stats = (lb, z, n.detach(), onehot.sum(0), (p * v[:, None]).sum(0), ent_sum, route[3].float())
+                stats = (lb, z, n.detach(), onehot.sum(0), (p * v[:, None]).sum(0), ent_sum, route[3].float(), (gate.detach()[:, 0] * v).sum())
         out_ids = ids.view(B, L)
         if cached is None:  # later loops pass back this very tensor (fresh) or the forced one: same plan, no re-sort
             self._cache = (out_ids if fresh else key, route)
@@ -239,10 +239,11 @@ class Backbone(nn.Module):
         for blk in self.coda:
             x = self._run(blk, x, cos, sin)
         zero = x.new_zeros((), dtype=torch.float32)
-        valid_n, assign, psum, ent_sum, rows = (torch.stack(t) for t in zip(*st))
+        valid_n, assign, psum, ent_sum, rows, gate_sum = (torch.stack(t) for t in zip(*st))
         aux = {"lb": torch.stack(lbs).mean() if lbs else zero,
                "z": torch.stack(zs).mean() if zs else zero,
                "usage": assign / valid_n.clamp(min=1)[:, None],
                # window-aggregable sums (see MoEFFN.forward): valid_n [n_core], assign / psum / rows [n_core, E]
-               "valid_n": valid_n, "assign": assign, "psum": psum, "ent_sum": ent_sum, "rows": rows}
+               "valid_n": valid_n, "assign": assign, "psum": psum, "ent_sum": ent_sum, "rows": rows,
+               "gate_sum": gate_sum}
         return self.norm(x), torch.stack(ids), aux
