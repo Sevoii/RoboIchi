@@ -294,3 +294,9 @@ C uses A's seeding API; E uses C (+F optionally); H uses C's poll/step format.
   coder; trivial no-op hook, no libriichi-derived logic — accepted, noted for clean-room record), synthetic legacy-order
   chankan tests. 40 tests pass; strict arena 100/100. Codex re-review -> WPH_REVIEW_V3.md.
 - 2026-12-06: ext/integration retested against fork main f5ac4a7: 91 py + 32 cargo pass. Submodule now tracks Sevoii main (f5ac4a7). Pulled user's GitHub update of roboichi/base (df15749, upstream #284; same tree as main).
+- 2026-12-06: WP-H round-3 review: APPROVE for the Tenhou arena baseline (WPH_REVIEW_V3.md). MERGED wp/mortal into
+  ext/integration (737ce8b). Worktree removed. Follow-ups (non-essential, candidates for Codex Sol): arena make_agent
+  drops check_rule for plain callables; signed-zero guard tie-break vs Rust total_cmp; direct hidden-tile assertion on
+  PlayerState JSON; README still says MortalAgent.check_rule (now instance method; use mortal_agent.check_rule).
+  Note: libriichi must be rebuilt from ext/integration (maturin develop --release -m libriichi/Cargo.toml) to get
+  encode_obs_batch / rule_based_agari / legal_mask.
