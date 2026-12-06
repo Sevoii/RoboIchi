@@ -888,3 +888,14 @@ pub fn encode_obs_batch_py<'py>(
     }
     Ok((PyArray3::from_owned_array(py, obs), PyArray2::from_owned_array(py, mask)))
 }
+
+#[pymethods]
+impl PlayerState {
+    /// Mortal's rule-based agari guard (`enable_rule_based_agari_guard`): `false` means the rule-based engine
+    /// vetoes declaring the available win (all-last, last place, cannot leave last place by winning).
+    /// Also `false` if no win is available.
+    #[pyo3(name = "rule_based_agari")]
+    fn rule_based_agari_py(&self) -> bool {
+        self.rule_based_agari()
+    }
+}
