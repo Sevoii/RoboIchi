@@ -25,7 +25,8 @@ def test_grouped_dispatch_matches_loop(skew):
         xx = x.clone().requires_grad_()
         flat = xx.reshape(-1, 128)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            r = m._grouped(flat, ids.reshape(-1)) if grouped else m._looped(flat, ids.reshape(-1))
+            route = m._route(ids.reshape(-1))
+            r = m._grouped(flat, route) if grouped else m._looped(flat, route)
         r.float().square().sum().backward()
         outs.append(r.float()), grads.append((xx.grad, m.experts[0].up.weight.grad.clone(), m.experts[3].down.weight.grad.clone()))
     assert torch.allclose(outs[0], outs[1], atol=2e-2, rtol=2e-2)

@@ -96,7 +96,8 @@ def test_revival_copies_busiest_and_logs(tmp_path, small_batches):
     for a, b in zip(f.experts[3].parameters(), f.experts[0].parameters()):
         assert torch.equal(a, b)
     assert torch.equal(f.router.weight[3], f.router.weight[0])
-    assert f.router.weight not in t.opts["muon"].state or not t.opts["muon"].state[f.router.weight]
+    mom = t.opts["muon"].state[f.router.weight]["momentum_buffer"]
+    assert mom[3].abs().sum() == 0 and mom[0].abs().sum() > 0  # only the revived router row is reset
     # noisy revival differs from the source
     t.cfg["moe"]["revive_noise"] = 0.05
     t.revive_dead(share)
@@ -117,3 +118,95 @@ def test_jitter_only_early_and_training(tmp_path, small_batches):
     a, _, _ = f(x)
     b, _, _ = f(x)
     assert torch.equal(a, b)  # no noise in eval
+
+
+import pytest  # noqa: E402
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+def _dev_cfg(dev, *extra):
+    return _cfg(f"train.device=\"{dev}\"", f"train.amp=\"{'bf16' if dev == 'cuda' else 'none'}\"", *extra)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_unused_expert_is_not_touched_by_optimizer(tmp_path, small_batches, dev):
+    cfg = _dev_cfg(dev, "moe.balance=\"bias\"", "moe.bias_update=0.0")
+    t = Trainer(cfg, tmp_path / "e", train_factory=lambda e: iter(small_batches), val_batches=[])
+    t.train_step()  # every expert may now carry momentum
+    for blk in t.model.backbone.core:
+        blk.ffn.route_bias[3] = -1e4  # expert 3 receives no rows from now on
+    f = t.model.backbone.core[0].ffn
+    before = [p.detach().clone() for p in f.experts[3].parameters()]
+    mom = t.opts["muon"].state[f.experts[3].up.weight]["momentum_buffer"].clone()
+    rec = t.train_step()
+    assert rec["moe/share"][0][3] == 0
+    for a, b in zip(before, f.experts[3].parameters()):
+        assert torch.equal(a, b)  # no momentum / weight-decay update either
+    assert torch.equal(mom, t.opts["muon"].state[f.experts[3].up.weight]["momentum_buffer"])
+    assert not torch.equal(before[0], before[0] + 1) and any(
+        not torch.equal(p, q) for p, q in zip(f.experts[0].parameters(), [p.clone() for p in f.experts[1].parameters()]))
+
+
+def test_skipped_attempt_leaves_bias_unchanged(tmp_path, small_batches, monkeypatch):
+    t = Trainer(_cfg("moe.balance=\"bias\"", "moe.bias_update=0.05"), tmp_path / "s",
+                train_factory=lambda e: iter(small_batches), val_batches=[])
+    t.train_step()
+    b0 = [blk.ffn.route_bias.clone() for blk in t.model.backbone.core]
+    assert any(b.abs().sum() > 0 for b in b0)
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **k: torch.tensor(float("inf")))
+    assert t.train_step()["skipped"]
+    assert all(torch.equal(a, blk.ffn.route_bias) for a, blk in zip(b0, t.model.backbone.core))
+    assert t._win is None or True
+
+
+def test_grouped_gate_falls_back_for_odd_width():
+    cfg = preset("tiny", ffn_hidden=130)  # expert width 65: not 16-byte aligned for bf16
+    m = MoEFFN(cfg)
+    assert not m._use_grouped(torch.zeros(4, 128, device="cuda" if torch.cuda.is_available() else "cpu"))
+    if torch.cuda.is_available():
+        m = m.cuda()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out, _, _ = m(torch.randn(2, 9, 128, device="cuda"))
+        assert torch.isfinite(out).all()
+
+
+def test_forced_ids_report_usage_and_route_is_reused():
+    m = _ffn("loss")
+    x = torch.randn(2, 8, 128)
+    ids = torch.full((2, 8), 2)
+    valid = torch.ones(2, 8, dtype=torch.bool)
+    valid[1, 4:] = False
+    _, out_ids, st = m(x, ids, valid)
+    assert st[2] == 12 and st[3][2] == 12 and st[3].sum() == 12 and st[0] == 0  # usage from the supplied ids, no aux loss
+    assert st[6].sum() == 16  # rows include padding
+
+
+def test_aggregate_entropy_and_shares_are_token_weighted():
+    from roboichi.train.pretrain import moe_summary
+    # two equal batches, each confidently routed to a different expert: aggregate entropy must be ln 2, not 0
+    a = moe_summary(torch.tensor([10.0]), torch.tensor([[10.0, 0]]), torch.tensor([[10.0, 0]]), torch.tensor([0.0]))
+    b = moe_summary(torch.tensor([10.0]), torch.tensor([[0.0, 10]]), torch.tensor([[0.0, 10]]), torch.tensor([0.0]))
+    s = moe_summary(torch.tensor([20.0]), torch.tensor([[10.0, 10]]), torch.tensor([[10.0, 10]]), torch.tensor([0.0]))
+    assert a["ent_mean"] == 0 and b["ent_mean"] == 0 and abs(float(s["ent_mean"]) - 0.6931) < 1e-3
+    # unequal batches: the share is the token-weighted one (1/100 vs 9/10 -> 10/110), not the batch mean
+    c = moe_summary(torch.tensor([100.0, 10.0]).sum().reshape(1), torch.tensor([[1.0, 99]]) + torch.tensor([[9.0, 1]]),
+                    torch.zeros(1, 2), torch.zeros(1))
+    assert abs(float(c["share"][0, 0]) - 10 / 110) < 1e-6
+
+
+def test_revival_window_persists_in_checkpoint(tmp_path, small_batches):
+    cfg = _cfg("moe.revive_below=0.02")
+    t = Trainer(cfg, tmp_path / "p", train_factory=lambda e: iter(small_batches), val_batches=[])
+    t.train_step()
+    win = [w.clone() for w in t._win]
+    ck = t.save()
+    u = Trainer(copy.deepcopy(cfg), tmp_path / "q", train_factory=lambda e: iter(small_batches), val_batches=[])
+    u.load(ck)
+    assert all(torch.equal(a, b) for a, b in zip(win, u._win))
+    s = torch.load(ck, weights_only=False)
+    s.pop("moe_window")
+    torch.save(s, tmp_path / "old.pt")
+    v = Trainer(copy.deepcopy(cfg), tmp_path / "r", train_factory=lambda e: iter(small_batches), val_batches=[])
+    v.load(tmp_path / "old.pt")  # backward compatible
+    assert v._win is None

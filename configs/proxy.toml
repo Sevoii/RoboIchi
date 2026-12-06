@@ -5,7 +5,8 @@ preset = "proxy"
 
 [data]
 tokens_per_batch = 32768
-num_workers = 4
+num_workers = 4  # NOTE: the worker count is part of the data-stream identity; resuming a checkpoint made with
+                 # another count (older presets used 6) fails the stream guard -- pass --set data.num_workers=6 for such runs
 
 [train]
 max_steps = 2000
