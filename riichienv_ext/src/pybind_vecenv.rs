@@ -160,7 +160,6 @@ fn poll_to_dict<'py>(py: Python<'py>, o: PollOut) -> PyResult<Bound<'py, PyDict>
         rows_into(py, &d, "om_", om)?;
     }
     d.set_item("game_id", arr(py, o.game_id))?;
-    d.set_item("game_seed", arr(py, o.game_seed))?;
     d.set_item("active", arr(py, o.active))?;
     d.set_item("new_game", arr(py, o.new_game))?;
     d.set_item("done", arr(py, o.done))?;
@@ -291,6 +290,12 @@ impl PyVecEnv {
         self.inner.current_log(i).map_err(|e| if i >= self.inner.n_games() { PyIndexError::new_err(e.0) } else { to_py_err(e) })
     }
 
+    /// PRIVILEGED: seed of each slot's current game (uint64 array). Walls are a pure function of the seed, so this
+    /// reveals all hidden information; use only for logging/bookkeeping, never as a policy input.
+    fn privileged_game_seeds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        PyArray1::from_vec(py, self.inner.privileged_game_seeds())
+    }
+
     /// Engine state of slot `i` (scores, riichi sticks, round, wall, phase) as a dict, for invariants / debugging.
     fn state_info<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, PyDict>> {
         let s = self.inner.state(i).map_err(|e| PyIndexError::new_err(e.0))?;
@@ -304,7 +309,6 @@ impl PyVecEnv {
         d.set_item("phase", s.phase as i32)?;
         d.set_item("current_player", s.current_player)?;
         d.set_item("drawable_count", s.wall.drawable_count)?;
-        d.set_item("seed", s.seed)?;
         d.set_item("sanchaho_is_draw", s.rule.sanchaho_is_draw)?;
         Ok(d)
     }

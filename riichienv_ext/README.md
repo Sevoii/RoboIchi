@@ -106,7 +106,7 @@ exactly `encode_events(mjai_log, perspective)`. Perspective view of seat `s`: ot
 twice without a step gives empty deltas the second time.
 
 Per game (length `n_games`): `game_id` int64 (index into the schedule; -1 for idle slots and for games started
-with `reset_game` / `start_game_from_round`), `game_seed` uint64, `active` bool (a running game with decisions),
+with `reset_game` / `start_game_from_round`), `active` bool (a running game with decisions),
 `new_game` bool (this poll's streams begin a new game: the first row is `start_game`; discard what you held for
 the slot, also after `reset_game`), `done` bool (game finished; its last rows, `end_kyoku`/`end_game`, are in this
 poll), `final_scores` int32 `[n,4]` and `final_ranks` uint8 `[n,4]` (1-4, ties by seat; valid where `done`;
@@ -126,6 +126,10 @@ visible even though `ryukyoku.reason` is not part of the event rows); `aborted =
 executed (`rule={"sanchaho_is_draw": False}`). `all_done` bool.
 
 ### Other methods
+
+**Privileged:** `env.privileged_game_seeds()` returns each slot's current game seed. The per-round walls are a pure
+function of the seed, so it reveals every hidden hand and future draw: `poll()` and `state_info()` deliberately do
+not contain it, and it must never feed a policy input (seeds of finished games are also in `pop_finished_logs()`).
 
 `env.random_actions(seed=None)` uniformly random legal answers for the last poll (int16; GIL released) -- for smoke
 tests and benchmarks. `env.reset_game(i, seed)` restarts slot `i` now (drops undelivered rows; does not consume the

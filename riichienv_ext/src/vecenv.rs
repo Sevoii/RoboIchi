@@ -446,7 +446,6 @@ pub struct PollOut {
     pub omni: Option<Streams>,
     // Per game.
     pub game_id: Vec<i64>,
-    pub game_seed: Vec<u64>,
     /// The slot has a running game with decisions.
     pub active: Vec<bool>,
     /// The streams of this poll start a new game (first row is `start_game`; drop earlier state of the slot).
@@ -682,7 +681,6 @@ impl VecEnv {
             s.drained = [s.enc.table.events.len(), s.enc.table.kyoku.len(), s.enc.table.outcome.len()];
 
             out.game_id.push(if s.status == Status::Idle { -1 } else { s.game_id });
-            out.game_seed.push(s.seed);
             out.active.push(s.status == Status::Running);
             out.new_game.push(std::mem::take(&mut s.new_game));
             let done = s.status == Status::DonePending;
@@ -796,6 +794,12 @@ impl VecEnv {
             return verr("current_log needs record_logs=True");
         }
         Ok(self.slots[i].game_log.clone())
+    }
+
+    /// **Privileged**: the current game seed of every slot. `round_wall(seed, ..)` is deterministic, so the seed
+    /// reveals every hidden hand and future draw; never feed it (or anything derived from it) to a policy.
+    pub fn privileged_game_seeds(&self) -> Vec<u64> {
+        self.slots.iter().map(|s| s.seed).collect()
     }
 
     /// Read-only view of the engine state of slot `i`.

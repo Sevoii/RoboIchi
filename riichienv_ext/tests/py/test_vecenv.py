@@ -353,3 +353,59 @@ def test_log_dir_and_bad_arguments(tmp_path):
         X.VecEnv(1, [1], game_mode="nope")
     with pytest.raises(IndexError):
         env.state_info(5)
+
+
+def test_no_seed_in_poll_or_state_info():
+    env = X.VecEnv(1, [42], threads=1)
+    p = env.poll(omniscient=True)
+    assert not any("seed" in k for k in p)
+    assert "seed" not in env.state_info(0)
+    assert list(env.privileged_game_seeds()) == [42]
+
+
+def test_daiminkan_with_simultaneous_chi_and_pass():
+    s2 = [2, 2, 2, 11, 14, 17, 20, 23, 26, 27, 28, 29, 31]  # three 3m
+    for chi_answer, chi_outcome in ((38, X.OUT_PREEMPTED), (45, X.OUT_EXECUTED)):
+        env, p = after_3m_discard([OYA, S1_CHI, s2, S3_JUNK])
+        assert list(p["seat"]) == [1, 2]
+        assert p["mask"][1] >> 42 & 1
+        env.step(acts(chi_answer, 42))
+        p = env.poll(omniscient=True)
+        # staged: only the kan seat is asked again, nothing resolved yet
+        assert list(p["seat"]) == [2] and list(p["kan_select"]) == [True]
+        assert int(p["mask"][0]) == 1 << 2 and len(p["res_seat"]) == 0 and len(p["om_ev_type"]) == 0
+        env.step(acts(2))
+        p = env.poll(omniscient=True)
+        assert outcome(p, 1) == (chi_answer, chi_outcome)
+        assert outcome(p, 2) == (42, X.OUT_EXECUTED) and list(p["res_kan_tile"][p["res_seat"] == 2]) == [2]
+        assert 6 in p["om_ev_type"] and 4 not in p["om_ev_type"]  # daiminkan, no chi
+
+
+def test_hidden_tiles_do_not_leak_into_perspective_stream():
+    seat2_a = [0, 6, 7, 12, 15, 18, 21, 24, 30, 31, 32, 33, 1]
+    seat2_b = [0, 0, 5, 10, 11, 16, 19, 22, 26, 27, 28, 29, 32]
+    seat3 = [6, 7, 12, 15, 18, 21, 24, 30, 31, 32, 33, 16, 25]
+
+    def play(seat2):
+        env = X.VecEnv(1, [], threads=1)
+        env.start_game_from_round(0, layout([OYA, S1_CHI, seat2, seat3], 2), [25000] * 4, 0, 0, 0, 0, seed=9)
+        parts, masks = [], []
+        for i in range(3):
+            p = env.poll(omniscient=True)
+            parts.append((stream(p, "", 0), stream(p, "om_", 0)))
+            masks.append((list(p["seat"]), [int(m) for m in p["mask"]]))
+            if i == 2:
+                break  # seat 1 now has to discard its (hidden, differing) draw
+            env.step(acts(*[2 if i == 0 else 45 for _ in p["seat"]]))
+        return parts, masks
+
+    (pa, ma), (pb, mb) = play(seat2_a), play(seat2_b)
+    assert ma[:2] == mb[:2]
+    n = 3
+    for k in ALL_KEYS:
+        np.testing.assert_array_equal(Collector.cat([x[0] for x in pa[:n]])[k], Collector.cat([x[0] for x in pb[:n]])[k], err_msg=k)
+    # the omniscient streams do differ (the test would be vacuous otherwise)
+    oa, ob = Collector.cat([x[1] for x in pa[:n]]), Collector.cat([x[1] for x in pb[:n]])
+    assert not np.array_equal(oa["ky_tehais"], ob["ky_tehais"])
+    # seat 1 drew a different (hidden) tile in the two games, yet seat 0 sees 255 in both
+    assert not np.array_equal(oa["ev_pai"], ob["ev_pai"])
