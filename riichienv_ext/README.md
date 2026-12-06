@@ -148,6 +148,54 @@ poll). `record_logs=True` keeps each game's mjai log: `env.pop_finished_logs() -
 release build): 1 thread 41 games/s (44k decisions/s), 2: 65, 4: 126, 8: 212, 16: 274 games/s.
 Scaling 1 -> 16 threads is ~6.6x (poll assembly and gzip/JSON bookkeeping are serial).
 
+## Duplicate arena (`roboichi/arena/`)
+
+`riichienv_ext` is a pure Rust extension, so the arena lives in the top-level Python package `roboichi.arena`
+(repo root; run from the repo root or put it on `PYTHONPATH`; tests: `pytest tests/arena`). It only needs the built
+`riichienv_ext` module.
+
+```
+python -m roboichi.arena --challenger random --baseline weak --mode 1v3 --seeds 0:2000 --slots 256 --threads 16 [--json out.json] [--log-dir logs/]
+```
+
+```python
+from roboichi.arena import run_arena, RandomAgent
+res = run_arena("random", "weak", "0:2000", mode="1v3", slots=256, threads=16)   # ArenaResult
+print(res.summary()); res.to_json("out.json"); res.paired["avg_pts"]              # mean, se, ci_low, ci_high
+```
+
+**Modes.** `1v3`: challenger (agent 0) vs three seats of the baseline (agent 1); every seed is played 4x with the
+challenger at seat 0, 1, 2, 3 (variant v = challenger seat). `2v2`: every seed is played 2x, A at seats 0 and 2 then
+the pairs swapped (A at seats 1 and 3). All variants share the seed. The VecEnv uses per-round walls (a pure function
+of seed, wind, kyoku, honba), so the deals match while the games reach the same round/honba; since calls still shift
+later draws in the engine (until the stable-wall rule, WP-F, exists) the duplicates are only partially identical. The
+dealer rotates, so a fixed seat only decides who starts as East. Seeds: `0:2000` (end exclusive), `5`, `1,2,3`, mixes.
+Many seeds run concurrently: `slots` games live in one VecEnv, each decision row is routed to the agent owning that
+seat in that game.
+
+**Agent protocol.** An agent is a callable `act(batch: AgentBatch) -> int16[n]` (Mortal-46 index per row; kan-select
+rows: tile type 0-33). `AgentBatch` holds, for the decisions of that agent's seats only: `game_idx` (VecEnv slot,
+recycled), `seat`, `mask`, `kan_select`, `new_game`, plus CSR perspective event rows (`ev_*`, `ky_*`, `oc_*` and
+`*_offsets`, same encoding as `VecEnv.poll`) accumulated since the agent last saw that (slot, seat); `new_game`
+means the stream restarted (first row `start_game`). Agents never get game seeds, game ids or omniscient streams
+(`BATCH_KEYS` is the full key set; the arena itself uses only `game_id`, never `privileged_game_seeds`). Subclass
+`Agent` (set `needs_events = False` to skip event bookkeeping) or `SeatAgent` (per-(slot, seat) state with
+`new_state / observe / decide`, reset on `new_game`). Built-ins: `random` (uniform legal), `weak` (`TsumogiriAgent`:
+always tsumogiri, passes every call and ron, never riichi or win), `first` (lowest legal index). Agents may also be
+`module:factory` strings or plain callables.
+
+**Statistics.** Placement points use `weights` for ranks 1-4 (default Houou 90/45/0/-135); ranks come from the
+engine (ties broken by seat). Per agent: rank counts/distribution, average rank, average placement points, average
+raw score delta (final score - 25000; no uma/oka; final scores include unclaimed riichi sticks), over all (game, seat)
+instances of the agent, and the same per seat. **Paired** statistics: for each seed take the mean over its duplicate
+games of (value of agent 0 - value of agent 1), where an agent's value in one game is the mean over the seats it
+plays (1v3: the baseline value is the mean of its 3 seats); the reported mean is the average over seeds, `se` =
+sample std (ddof 1) / sqrt(n_seeds), 95% CI = mean +/- 1.96 se. Metrics: `avg_pts`, `avg_rank`, `score_delta`.
+Seeds, not games, are the units of independence. Results: `ArenaResult` dataclass, `.summary()` text, `.to_json(path,
+include_raw=False)` (raw per-game ranks/scores optional). `log_dir=` writes `seed{seed:016x}_v{variant}.mjai.gz`.
+Random agents are seeded per instance; results are independent of `threads`, and (for stateless deterministic agents)
+of `slots`.
+
 ## Rust API
 
 `riichienv_ext::codec::{tile136_to_37, tile37_to_136, action_key, legal_mask, kan_select_mask, legal_set, resolve}`,
