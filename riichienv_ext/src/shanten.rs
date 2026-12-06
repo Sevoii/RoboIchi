@@ -63,6 +63,14 @@ impl Search<'_> {
 
     // phase 2: extract partial sets (pairs, adjacent, gap) from the leftovers, starting at position i
     fn partials(&mut self, mut i: usize, sets: i32, partial: i32) {
+        let cap = (4 - sets - self.n_sets_fixed).max(0);
+        if 2 * sets + cap <= self.best {
+            return;
+        }
+        if partial >= cap {
+            self.eval(sets, partial);
+            return;
+        }
         while i < 34 && self.c[i] == 0 {
             i += 1;
         }
@@ -221,21 +229,36 @@ pub fn waits(counts: &Counts, n_melds: usize) -> u64 {
     if total != 13 - 3 * n_melds as u32 {
         return 0;
     }
-    let orphan_kinds = ORPHANS.iter().filter(|&&i| c[i] >= 1).count();
+    // A regular hand has one group containing a pair and all other groups
+    // containing only sets. Each suit and the honors form a separate group.
+    let mut residues = [0; 4];
+    for (i, &count) in c.iter().enumerate() {
+        residues[(i / 9).min(3)] += count;
+    }
+    residues.iter_mut().for_each(|n| *n %= 3);
+    let ones = residues.iter().filter(|&&n| n == 1).count();
+    let twos = residues.iter().filter(|&&n| n == 2).count();
+    let want = match (ones, twos) {
+        (1, 0) => 1,
+        (0, 2) => 2,
+        _ => 3,
+    };
+    let pairs = n_melds == 0 && c.iter().filter(|&&n| n == 2).count() == 6;
+    let orphans = n_melds == 0 && ORPHANS.iter().filter(|&&i| c[i] >= 1).count() >= 12;
     let mut out = 0u64;
     for t in 0..34 {
         if c[t] >= 4 {
             continue;
         }
-        // only types near existing tiles (or orphans, for kokushi) can complete a hand
-        let near = if is_suit(t) {
+        // A regular completion must use a nearby tile in an eligible group.
+        let regular = residues[(t / 9).min(3)] == want && if is_suit(t) {
             let lo = t - t % 9;
             let hi = lo + 8;
             (t.saturating_sub(2).max(lo)..=(t + 2).min(hi)).any(|u| c[u] > 0)
         } else {
             c[t] > 0
         };
-        if !(near || orphan_kinds >= 12 && ORPHANS.contains(&t)) {
+        if !(regular || pairs && c[t] == 1 || orphans && ORPHANS.contains(&t)) {
             continue;
         }
         c[t] += 1;
@@ -289,5 +312,37 @@ mod tests {
         let w = waits(&hand("23m456p789s11122z"), 0);
         assert_eq!(w & ((1 << 0) | (1 << 3)), (1 << 0) | (1 << 3));
         assert_eq!(waits(&hand("1122m3344p5566s7z"), 0), 1 << 33);
+    }
+
+    #[test]
+    fn wait_filter_matches_exhaustive_completions() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(325);
+        for melds in 0..=4 {
+            for _ in 0..500 {
+                let mut counts = [0; 34];
+                for _ in 0..13 - 3 * melds {
+                    loop {
+                        let tile = rng.random_range(0..34);
+                        if counts[tile] < 4 {
+                            counts[tile] += 1;
+                            break;
+                        }
+                    }
+                }
+                let mut expected = 0;
+                for tile in 0..34 {
+                    if counts[tile] < 4 {
+                        counts[tile] += 1;
+                        if is_complete(&counts, melds) {
+                            expected |= 1 << tile;
+                        }
+                        counts[tile] -= 1;
+                    }
+                }
+                assert_eq!(waits(&counts, melds), expected, "{counts:?}, {melds} melds");
+            }
+        }
     }
 }
