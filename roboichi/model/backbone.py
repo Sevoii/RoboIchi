@@ -71,36 +71,110 @@ class MoEFFN(nn.Module):
         self.router = nn.Linear(d, self.n, bias=False)
         self.shared = SwiGLU(d, h)
         self.experts = nn.ModuleList(SwiGLU(d, h) for _ in range(self.n))
+        self.balance = cfg.moe_balance
+        # Non-learned selection bias (aux-loss-free balancing). Only a checkpointed buffer in "bias" mode so that
+        # the default ("loss") state_dict is unchanged.
+        self.register_buffer("route_bias", torch.zeros(self.n), persistent=self.balance == "bias")
+        self.jitter = 0.0  # multiplicative router-input noise half-width; set by the trainer (training only)
+        self._cache = None  # (ids tensor object, dispatch plan) for the reused loops of one backbone forward
 
-    def forward(self, x, ids=None, valid=None):
-        B, L, d = x.shape
-        flat = x.reshape(-1, d)
-        logits = self.router(flat).float()
-        probs = logits.softmax(-1)
-        fresh = ids is None
-        ids = probs.argmax(-1) if fresh else ids.reshape(-1)
-        gate = probs.gather(1, ids[:, None])
+    def _use_grouped(self, flat):
+        """Grouped GEMM needs CUDA, bf16 operands (the autocast case) and 16-byte aligned widths; everything else
+        (CPU, fp32, odd widths) uses the per-expert loop."""
+        if not flat.is_cuda or not hasattr(torch, "_grouped_mm"):
+            return False
+        dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else flat.dtype
+        d, h = flat.shape[-1], self.experts[0].down.in_features
+        return dt == torch.bfloat16 and d % 8 == 0 and h % 8 == 0
+
+    def _route(self, ids):
+        """Dispatch plan from the chosen expert ids, without host syncs: stable sort order, inverse permutation, end
+        offsets of each expert's segment (int32) and per-expert row counts. Cached per ids tensor for the loops."""
         order = torch.argsort(ids, stable=True)
-        counts = torch.bincount(ids, minlength=self.n).tolist()
-        xs, parts, off = flat[order], [], 0
-        for e, c in enumerate(counts):
+        offs = torch.searchsorted(ids[order], torch.arange(self.n, device=ids.device), right=True)
+        rows = offs - torch.cat([offs.new_zeros(1), offs[:-1]])
+        inv = torch.empty_like(order)
+        inv[order] = torch.arange(len(order), device=order.device)
+        return order, inv, offs.to(torch.int32), rows
+
+    def _looped(self, flat, route):
+        """Reference path: sort, one matmul per non-empty expert (host sync for the segment sizes)."""
+        order, inv, _, rows = route
+        xs, parts, off = flat.index_select(0, order), [], 0
+        for e, c in enumerate(rows.tolist()):
             if c:
                 parts.append(self.experts[e](xs[off:off + c]))
                 off += c
-        ys = torch.cat(parts)
-        routed = torch.empty_like(ys)
-        routed[order] = ys
+        return torch.cat(parts).index_select(0, inv)
+
+    def _grouped(self, flat, route):
+        """Same math as ``_looped`` with two grouped GEMMs over expert-sorted rows; segment offsets stay on the device
+        (no host sync). Weights are cast to bf16 here exactly as autocast would cast them inside nn.Linear."""
+        bf = torch.bfloat16
+        order, inv, offs, _ = route
+        up = torch.stack([e.up.weight for e in self.experts]).to(bf)      # [E, 2h, d]
+        down = torch.stack([e.down.weight for e in self.experts]).to(bf)  # [E, d, h]
+        xs = flat.index_select(0, order).to(bf)
+        g, u = torch._grouped_mm(xs, up.transpose(1, 2), offs=offs).chunk(2, dim=-1)
+        ys = torch._grouped_mm(F.silu(g) * u, down.transpose(1, 2), offs=offs)
+        return ys.index_select(0, inv)
+
+    @torch.no_grad()
+    def update_bias(self, load, u):
+        """b_i += u * sign(mean_load - load_i); load [E] = this step's token fractions (sums to 1)."""
+        self.route_bias += u * torch.sign(1.0 / self.n - load.to(self.route_bias))
+
+    @torch.no_grad()
+    def revive(self, e, src, noise):
+        """Copy expert ``src`` (and its router row) into ``e`` plus gaussian noise of ``noise`` x weight std."""
+        for pe, ps in zip(self.experts[e].parameters(), self.experts[src].parameters()):
+            pe.copy_(ps + noise * ps.std() * torch.randn_like(ps))
+        r = self.router.weight
+        r[e].copy_(r[src] + noise * r[src].std() * torch.randn_like(r[src]))
+
+    def forward(self, x, ids=None, valid=None):
+        """Returns (out, ids, stats). ``stats`` = (lb, z, valid_n, assign[E], psum[E], ent_sum, rows[E]) the first time
+        a given ``ids`` tensor is seen (the routing decision, or the supplied forced ids); zeros when the routing is
+        reused by a later loop. lb / z (aux losses) exist only for fresh routing. assign / psum / ent_sum are summed
+        over valid tokens so that windows aggregate exactly; rows counts every dispatched row (padding included)."""
+        B, L, d = x.shape
+        flat = x.reshape(-1, d)
+        fresh = ids is None
+        rin = flat
+        if fresh and self.jitter > 0 and self.training:
+            rin = flat * (1 + self.jitter * (2 * torch.rand_like(flat) - 1))
+        logits = self.router(rin).float()
+        probs = logits.softmax(-1)
+        if not fresh:
+            key, ids = ids, ids.reshape(-1)  # forced / reused routing: the selection bias is not applied
+        elif self.balance == "bias":
+            ids = (logits + self.route_bias).argmax(-1)  # bias steers selection only; gate stays unbiased
+        else:
+            ids = probs.argmax(-1)
+        cached = None if fresh or self._cache is None or self._cache[0] is not key else self._cache[1]
+        route = cached if cached is not None else self._route(ids)
+        gate = probs.gather(1, ids[:, None])
+        routed = self._grouped(flat, route) if self._use_grouped(flat) else self._looped(flat, route)
         out = self.shared(flat) + gate.to(routed.dtype) * routed
-        stats = None
-        if fresh:
+        z0 = flat.new_zeros((), dtype=torch.float32)
+        stats = (z0, z0, z0, *(torch.zeros(self.n, device=x.device),) * 2, z0, torch.zeros(self.n, device=x.device))
+        if cached is None:
             v = torch.ones_like(gate[:, 0]) if valid is None else valid.reshape(-1).float()
-            n = v.sum().clamp(min=1)
-            frac = (F.one_hot(ids, self.n).float() * v[:, None]).sum(0) / n
-            mean_p = (probs * v[:, None]).sum(0) / n
-            lb = self.n * (frac * mean_p).sum()
-            z = (torch.logsumexp(logits, -1) ** 2 * v).sum() / n
-            stats = (lb, z, frac.detach())
-        return out.view(B, L, d), ids.view(B, L), stats
+            n = v.sum()
+            nn_ = n.clamp(min=1)
+            onehot = F.one_hot(ids, self.n).float() * v[:, None]
+            frac = onehot.sum(0) / nn_
+            mean_p = (probs * v[:, None]).sum(0) / nn_
+            lb = self.n * (frac * mean_p).sum() if fresh else z0
+            z = (torch.logsumexp(logits, -1) ** 2 * v).sum() / nn_ if fresh else z0
+            with torch.no_grad():
+                p = probs.detach()
+                ent_sum = (-(p * logits.detach().log_softmax(-1)).sum(-1) * v).sum()
+                stats = (lb, z, n.detach(), onehot.sum(0), (p * v[:, None]).sum(0), ent_sum, route[3].float())
+        out_ids = ids.view(B, L)
+        if cached is None:  # later loops pass back this very tensor (fresh) or the forced one: same plan, no re-sort
+            self._cache = (out_ids if fresh else key, route)
+        return out.view(B, L, d), out_ids, stats
 
 
 class Block(nn.Module):
@@ -117,11 +191,7 @@ class Block(nn.Module):
         if not self.moe:
             return x + self.drop(self.ffn(self.n2(x)))
         y, ids, stats = self.ffn(self.n2(x), ids, valid)
-        x = x + self.drop(y)
-        if stats is None:  # reused routing: no fresh statistics (keep tuple structure checkpoint-friendly)
-            z = x.new_zeros((), dtype=torch.float32)
-            stats = (z, z, torch.zeros(self.ffn.n, device=x.device))
-        return x, ids, stats
+        return x + self.drop(y), ids, stats
 
 
 class Backbone(nn.Module):
@@ -151,20 +221,28 @@ class Backbone(nn.Module):
         for blk in self.prelude:
             x = self._run(blk, x, cos, sin)
         ids = [None if forced_ids is None else forced_ids[j] for j in range(cfg.n_core)]
-        lbs, zs, usage = [], [], []
+        for blk in self.core:
+            blk.ffn._cache = None
+        lbs, zs, st = [], [], []
         for loop in range(cfg.n_loops):
             x = x + self.loop_embed.weight[loop]
             for j, blk in enumerate(self.core):
-                x, ids_j, (lb, z, frac) = self._run(blk, x, cos, sin, ids[j], valid)
-                if ids[j] is None:  # first pass: routing decision (and its aux losses) happens here
+                fresh = ids[j] is None
+                x, ids_j, stats = self._run(blk, x, cos, sin, ids[j], valid)
+                if fresh:  # first pass: routing decision (and its aux losses) happens here
                     ids[j] = ids_j
-                    lbs.append(lb), zs.append(z), usage.append(frac)
-                elif loop == 0:     # forced ids: report them, no balance statistics to optimise
-                    usage.append(frac)
+                    lbs.append(stats[0]), zs.append(stats[1])
+                if loop == 0:  # statistics of the routing actually used (forced ids are reported, not optimised)
+                    st.append(stats[2:])
+        for blk in self.core:
+            blk.ffn._cache = None
         for blk in self.coda:
             x = self._run(blk, x, cos, sin)
         zero = x.new_zeros((), dtype=torch.float32)
+        valid_n, assign, psum, ent_sum, rows = (torch.stack(t) for t in zip(*st))
         aux = {"lb": torch.stack(lbs).mean() if lbs else zero,
                "z": torch.stack(zs).mean() if zs else zero,
-               "usage": torch.stack(usage)}
+               "usage": assign / valid_n.clamp(min=1)[:, None],
+               # window-aggregable sums (see MoEFFN.forward): valid_n [n_core], assign / psum / rows [n_core, E]
+               "valid_n": valid_n, "assign": assign, "psum": psum, "ent_sum": ent_sum, "rows": rows}
         return self.norm(x), torch.stack(ids), aux

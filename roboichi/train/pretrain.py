@@ -16,6 +16,8 @@ import random
 import re
 import time
 import tomllib
+import warnings
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
@@ -27,6 +29,58 @@ from roboichi.data.pretrain import PretrainDataset, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE  # 64-bit pseudo-handle: default int restype would truncate it
+    k.GetCurrentProcess.argtypes = []
+    k.SetPriorityClass.argtypes, k.SetPriorityClass.restype = [wintypes.HANDLE, wintypes.DWORD], wintypes.BOOL
+    k.GetPriorityClass.argtypes, k.GetPriorityClass.restype = [wintypes.HANDLE], wintypes.DWORD
+    return k, k.GetCurrentProcess()
+
+
+def _set_low_priority(nice=10):
+    """Below-normal priority for this process (children inherit it on Windows; set again in workers anyway).
+    Linux: raise niceness to at least ``nice`` (idempotent for workers that already inherited it)."""
+    if os.name == "nt":
+        import ctypes
+        k, h = _kernel32()
+        if not k.SetPriorityClass(h, 0x4000):  # BELOW_NORMAL_PRIORITY_CLASS
+            warnings.warn(f"SetPriorityClass failed (error {ctypes.get_last_error()})")
+    else:
+        cur = os.nice(0)
+        if cur < nice:
+            os.nice(nice - cur)
+
+
+def _get_priority_class():
+    if os.name != "nt":
+        return os.nice(0)
+    k, h = _kernel32()
+    return k.GetPriorityClass(h)
+
+
+def worker_init(worker_id, low_priority=True):
+    """DataLoader worker: 1 torch thread, optional low priority (module-level so it pickles under spawn)."""
+    torch.set_num_threads(1)
+    if low_priority:
+        _set_low_priority()
+
+
+def apply_system_limits(sys_cfg):
+    """Apply ``system.*`` (low_priority, torch_threads) to the main process; returns the worker_init_fn to use.
+    torch_threads = 0 leaves torch and the OMP/MKL environment untouched."""
+    n = int(sys_cfg["torch_threads"])
+    if n > 0:
+        for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ.setdefault(k, str(n))
+        torch.set_num_threads(n)
+    if sys_cfg["low_priority"]:
+        _set_low_priority()
+    return partial(worker_init, low_priority=bool(sys_cfg["low_priority"]))
 
 
 def repo_root():
@@ -57,6 +111,15 @@ DEFAULTS = {
     "optim": {"lr_adamw": 1e-3, "lr_muon": 1e-3, "wd_adamw": 0.01, "wd_muon": 0.01, "betas": [0.9, 0.95],
               "muon_momentum": 0.95, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
               "min_lr_ratio": 0.1, "decay_frac": 0.2},
+    # system: low_priority -> BELOW_NORMAL (Windows) / nice 10 (Linux) for trainer + loader workers;
+    # torch_threads -> torch.set_num_threads in the trainer (loader workers always use 1; 0 = leave torch default).
+    # moe: balance "loss" (Switch loss, default) | "bias" (aux-loss-free selection bias, Switch weight forced to 0);
+    # bias_update = u in b_i += u*sign(mean_load - load_i); jitter_steps/jitter_eps = router-input noise early on;
+    # revive_below > 0 = copy the busiest expert into any expert whose share over the last log window is below it
+    # (after optim.warmup_steps); warn_below = log warning threshold on per-expert token share.
+    "moe": {"balance": "loss", "bias_update": 1e-3, "jitter_steps": 0, "jitter_eps": 0.01,
+            "revive_below": 0.0, "revive_noise": 0.01, "warn_below": 0.02},
+    "system": {"low_priority": True, "torch_threads": 4},
     "train": {"max_steps": 1000, "tokens_per_step": 131072, "eval_every": 500, "ckpt_every": 500, "keep_last": 3,
               "log_every": 10, "amp": "auto", "compile": False, "device": "auto", "seed": 0, "max_minutes": 0.0},
 }
@@ -146,6 +209,18 @@ def to_device(batch, device):
             for k, v in batch.items()}
 
 
+MOE_KEYS = ("valid_n", "assign", "psum", "ent_sum", "rows")
+
+
+def moe_summary(valid_n, assign, psum, ent_sum):
+    """Shares and router entropies from window/eval sums (token-weighted): valid_n [C], assign / psum [C, E],
+    ent_sum [C]. Entropy of the aggregate mean probability is computed once, from the summed probabilities."""
+    n = valid_n.clamp(min=1)
+    mp = psum / n[:, None]
+    return {"share": assign / n[:, None], "ent_tok": ent_sum / n,
+            "ent_mean": -(mp * mp.clamp(min=1e-12).log()).sum(-1)}
+
+
 def rng_state():
     return {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
             "numpy": np.random.get_state(), "python": random.getstate()}
@@ -173,14 +248,19 @@ class Trainer:
         t, o = cfg["train"], cfg["optim"]
         self.device = torch.device(device or (("cuda" if torch.cuda.is_available() else "cpu")
                                               if t["device"] == "auto" else t["device"]))
+        self.worker_init_fn = apply_system_limits(cfg["system"])
         torch.manual_seed(t["seed"])
         np.random.seed(t["seed"])
         random.seed(t["seed"])
         mcfg = dict(cfg["model"])
+        mcfg["moe_balance"] = cfg["moe"]["balance"]
         self.mcfg = preset(mcfg.pop("preset"), **mcfg)
         self.model = MahjongModel(self.mcfg).to(self.device)
         self.fwd = torch.compile(self.model) if t["compile"] else self.model
         self.lcfg = LossConfig(**cfg["loss"])
+        if cfg["moe"]["balance"] == "bias":
+            self.lcfg.w_lb = 0.0  # the bias replaces the Switch loss; z-loss stays
+        self._win = None  # pending revival/warning window: [valid tokens [n_core], assignments [n_core, E]]
         self.opts = build_optimizers(self.model, o)
         sched = lambda s: lr_scale(s, o, t["max_steps"])  # noqa: E731
         self.scheds = {k: torch.optim.lr_scheduler.LambdaLR(v, sched) for k, v in self.opts.items()}
@@ -242,7 +322,7 @@ class Trainer:
                              history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
                              epoch=epoch)
         loader = make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
-                             pin_memory=self.device.type == "cuda")
+                             pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn)
         # Dedicated generator: creating the iterator must not consume (or depend on) the global torch RNG.
         loader.generator = torch.Generator().manual_seed(self.cfg["train"]["seed"] * 1_000_003 + epoch)
         return iter(loader)
@@ -252,7 +332,7 @@ class Trainer:
             d = self.cfg["data"]
             ds = PretrainDataset(self._index_path(), d["val_split"], seat="random", max_len=d["max_len"], seed=0)
             loader = make_loader(ds, d["tokens_per_batch"], d["eval_workers"], d["pad_to_multiple"],
-                                 d["bucket_size"], pin_memory=False)
+                                 d["bucket_size"], pin_memory=False, worker_init_fn=self.worker_init_fn)
             loader.generator = torch.Generator().manual_seed(12345)
             self._val = list(islice(iter(loader), d["eval_batches"]))
         return self._val
@@ -295,18 +375,42 @@ class Trainer:
         for b in window:
             denoms = add_denoms(denoms, denominators(b))
         acc, padded = {}, sum(b["attention_mask"].numel() for b in window)
+        mo = self.cfg["moe"]
+        jit = mo["jitter_eps"] if self.step < mo["jitter_steps"] else 0.0
+        cores = [blk.ffn for blk in self.model.backbone.core]
+        for f in cores:
+            f.jitter = jit
+        mc = None  # window sums of the routing statistics: valid_n, assign, psum, ent_sum, rows
         for b in window:
             b = to_device(b, self.device)
             with self._autocast():
                 out = self.fwd(b)
                 loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl, denoms)
             self.scaler.scale(loss).backward()
+            part = [out[k].detach().float() for k in MOE_KEYS]
+            mc = part if mc is None else [m + p for m, p in zip(mc, part)]
             terms["total"] = loss.detach()
-            for k, v in terms.items():
-                acc[k] = acc.get(k, 0.0) + float(v)
+            for k, v in terms.items():  # stays on device; fetched once per optimizer step
+                acc[k] = acc[k] + v if k in acc else v
         for opt in self.opts.values():
             self.scaler.unscale_(opt)
-        gn = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"]))
+        gn_t = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"])
+        keys = list(acc)  # one host transfer: loss terms, grad norm and the routing statistics
+        flat = torch.cat([torch.stack([acc[k].float() for k in keys]), torch.as_tensor(gn_t, device=self.device).float().reshape(1),
+                          *[m.reshape(-1) for m in mc]]).tolist()
+        acc = dict(zip(keys, flat[:len(keys)]))
+        gn = flat[len(keys)]
+        shapes, off, mcpu = [m.shape for m in mc], len(keys) + 1, []
+        for sh_ in shapes:
+            n_ = int(np.prod(sh_))
+            mcpu.append(torch.tensor(flat[off:off + n_]).reshape(sh_))
+            off += n_
+        valid_n, assign, psum, ent_sum, rows = mcpu
+        for f, row in zip(cores, rows):  # an expert that got no rows all window must not be touched by the optimizers
+            for e in torch.nonzero(row == 0).flatten().tolist():  # (the loop path leaves such grads None; grouped GEMM gives zeros)
+                for p in f.experts[e].parameters():
+                    p.grad = None
+        sm = moe_summary(valid_n, assign, psum, ent_sum)
         scale_before = self.scaler.get_scale() if self.scaler.is_enabled() else None
         ok = math.isfinite(gn)
         if ok:
@@ -316,10 +420,15 @@ class Trainer:
         if scale_before is not None and self.scaler.get_scale() < scale_before:
             ok = False  # fp16 overflow: GradScaler skipped the update
         self.attempts += 1
-        if ok:  # skipped updates consume neither the LR schedule nor the step budget
-            for s in self.scheds.values():
-                s.step()
+        if ok:  # skipped updates consume neither the LR schedule nor the step budget (nor the routing bias)
+            for s_ in self.scheds.values():
+                s_.step()
             self.step += 1
+            if mo["balance"] == "bias":  # selection-bias update from this window's loads
+                for f, load in zip(cores, sm["share"]):
+                    f.update_bias(load, mo["bias_update"])
+            w = self._win
+            self._win = [m.clone() for m in (valid_n, assign)] if w is None else [a_ + b_ for a_, b_ in zip(w, (valid_n, assign))]
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         dt = time.time() - t0
@@ -328,9 +437,39 @@ class Trainer:
                "grad_norm": gn, "lr_adamw": self.opts["adamw"].param_groups[0]["lr"],
                "tokens": tokens, "tokens_per_s": tokens / dt, "padded_tokens_per_s": padded / dt, "step_s": dt,
                "microbatches": len(window)}
+        rec["moe/share"] = sm["share"].round(decimals=4).tolist()
+        rec["moe/ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
+        rec["moe/ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
+        rec["moe/min_share"], rec["moe/max_share"] = float(sm["share"].min()), float(sm["share"].max())
         if self.device.type == "cuda":
             rec["mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
         return rec
+
+    def revive_dead(self, share):
+        """share [n_core, E] over the last log window. Returns list of (block, expert, source) revived."""
+        mo, done = self.cfg["moe"], []
+        for j, blk in enumerate(self.model.backbone.core):
+            for e in torch.nonzero(share[j] < mo["revive_below"]).flatten().tolist():
+                src = int(share[j].argmax())
+                if src == e:
+                    continue
+                blk.ffn.revive(e, src, mo["revive_noise"])
+                for opt in self.opts.values():  # stale optimizer state belongs to the old weights
+                    for p in blk.ffn.experts[e].parameters():
+                        opt.state.pop(p, None)
+                    for v in opt.state.get(blk.ffn.router.weight, {}).values():  # only the revived router row
+                        if torch.is_tensor(v) and v.shape == blk.ffn.router.weight.shape:
+                            v[e].zero_()
+                done.append((j, e, src))
+        return done
+
+    def warn_shares(self, share, where):
+        lo = self.cfg["moe"]["warn_below"]
+        for j, row in enumerate(torch.as_tensor(share).reshape(-1, torch.as_tensor(share).shape[-1])):
+            bad = torch.nonzero(row < lo).flatten().tolist()
+            if bad:
+                print(f"WARNING {where}: core block {j} experts {bad} below {lo:.0%} token share "
+                      f"({[round(float(row[e]), 4) for e in bad]})", flush=True)
 
     @torch.no_grad()
     def evaluate(self):
@@ -338,7 +477,7 @@ class Trainer:
         n_cls = 7
         S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0, "kan_forced": 0,
              "wt_n": np.zeros(3), "wt_c": np.zeros(3), "bit_n": np.zeros(n_cls), "bit_c": np.zeros(n_cls)}
-        terms_sum, usage, nb = {}, 0.0, 0
+        terms_sum, nb, mc = {}, 0, None
         for cpu in self.val_batches():
             b = to_device(cpu, self.device)
             with self._autocast():
@@ -363,7 +502,8 @@ class Trainer:
                 S["bit_n"][i] += int(m.sum()); S["bit_c"][i] += float(ok[m].sum())
             for k, v in terms.items():
                 terms_sum[k] = terms_sum.get(k, 0.0) + float(v)
-            usage = usage + out["usage"].float().cpu().numpy()
+            part = [out[k].float().cpu() for k in MOE_KEYS[:4]]
+            mc = part if mc is None else [m + p for m, p in zip(mc, part)]
             nb += 1
         div = lambda a, b: float(a / b) if b else None  # noqa: E731
         names = ["forced", "all_last", "call", "riichi", "push_fold", "near_tenpai", "extra"]
@@ -377,7 +517,12 @@ class Trainer:
             rec[f"val/acc_{nme}"] = div(S["bit_c"][i], S["bit_n"][i])
         for k, v in terms_sum.items():
             rec[f"val/{k}"] = v / max(nb, 1)
-        rec["val/expert_usage"] = (usage / max(nb, 1)).round(4).tolist()
+        if mc is not None:  # token-weighted over the whole validation set
+            sm = moe_summary(*mc)
+            rec["val/expert_usage"] = sm["share"].round(decimals=4).tolist()
+            rec["val/router_ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
+            rec["val/router_ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
+            self.warn_shares(sm["share"], "val")
         self.model.train()
         return rec
 
@@ -387,7 +532,10 @@ class Trainer:
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
                 "best_val": self.best_val, "rng": rng_state(), "config": self.cfg,
-                "index": self.index_identity()}
+                "index": self.index_identity(),
+                # pending revival/warning window (only needed for resume equivalence when revival is on)
+                "moe_window": ([w.cpu() for w in self._win] if self._win is not None and self.cfg["moe"]["revive_below"] > 0
+                               else None)}
 
     def save(self, best=False):
         path = self.run_dir / f"ckpt_{self.step:08d}.pt"
@@ -428,6 +576,8 @@ class Trainer:
         self.scaler.load_state_dict(s["scaler"])
         self.step, self.epoch, self.best_val = s["step"], s["epoch"], s["best_val"]
         self._skip = s["batch_in_epoch"]
+        w = s.get("moe_window")  # absent in older checkpoints
+        self._win = list(w) if w is not None else None
         self.stream = None
         set_rng_state(s["rng"])
 
@@ -462,6 +612,15 @@ class Trainer:
                     break
                 continue
             if self.step % t["log_every"] == 0 or self.step == 1:
+                win, self._win = self._win, None
+                if win is not None:  # share over the whole window = total assignments / total valid tokens
+                    win = win[1] / win[0].clamp(min=1)[:, None]
+                    self.warn_shares(win, f"train step {self.step}")
+                    if self.cfg["moe"]["revive_below"] > 0 and self.step > self.cfg["optim"]["warmup_steps"]:
+                        revived = self.revive_dead(win)
+                        if revived:
+                            rec["moe/revived"] = revived
+                            print(f"  revived (block, expert, source): {revived}", flush=True)
                 self.log(rec)
                 print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f} "
                       f"gn {rec['grad_norm']:.2f} {rec['tokens_per_s']/1e3:.1f}k tok/s", flush=True)

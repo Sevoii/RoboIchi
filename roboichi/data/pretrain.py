@@ -232,7 +232,7 @@ class _BucketedBatches(IterableDataset):
 
 
 def make_loader(dataset, tokens_per_batch=32768, num_workers=0, pad_to_multiple=64,
-                bucket_size=128, pin_memory=True):
+                bucket_size=128, pin_memory=True, worker_init_fn=None):
     """Batch by padded token count, including the critic if present.
 
     A single sequence larger than the budget is emitted alone. The bucket
@@ -244,4 +244,4 @@ def make_loader(dataset, tokens_per_batch=32768, num_workers=0, pad_to_multiple=
     return DataLoader(buckets, batch_size=None, num_workers=num_workers,
                       collate_fn=partial(collate_pretrain, pad_to_multiple=pad_to_multiple),
                       pin_memory=pin_memory, persistent_workers=num_workers > 0,
-                      prefetch_factor=1 if num_workers else None)
+                      prefetch_factor=1 if num_workers else None, worker_init_fn=worker_init_fn)
