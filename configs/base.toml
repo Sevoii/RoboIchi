@@ -20,3 +20,12 @@ ckpt_every = 1000
 # [system]  (defaults shown) keep the PC usable while training
 # low_priority = true   # BELOW_NORMAL priority (Windows) / nice 10 (Linux), trainer and loader workers
 # torch_threads = 4     # trainer torch threads; loader workers use 1
+
+# [moe]  (defaults shown; defaults reproduce the previous behaviour)
+# balance = "loss"       # "loss" = Switch loss + z-loss | "bias" = aux-loss-free selection bias (Switch weight -> 0)
+# bias_update = 1e-3     # u in b_i += u * sign(mean_load - load_i), after every optimizer step
+# jitter_steps = 0       # router-input multiplicative noise for the first N steps (0 = off)
+# jitter_eps = 0.01
+# revive_below = 0.0     # >0: expert with a smaller share over the last log window gets the busiest expert's weights
+# revive_noise = 0.01
+# warn_below = 0.02      # log a warning when a per-expert token share falls below this

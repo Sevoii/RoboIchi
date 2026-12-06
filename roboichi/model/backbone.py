@@ -71,6 +71,11 @@ class MoEFFN(nn.Module):
         self.router = nn.Linear(d, self.n, bias=False)
         self.shared = SwiGLU(d, h)
         self.experts = nn.ModuleList(SwiGLU(d, h) for _ in range(self.n))
+        self.balance = cfg.moe_balance
+        # Non-learned selection bias (aux-loss-free balancing). Only a checkpointed buffer in "bias" mode so that
+        # the default ("loss") state_dict is unchanged.
+        self.register_buffer("route_bias", torch.zeros(self.n), persistent=self.balance == "bias")
+        self.jitter = 0.0  # multiplicative router-input noise half-width; set by the trainer (training only)
 
     @staticmethod
     def _use_grouped(flat):
@@ -109,13 +114,34 @@ class MoEFFN(nn.Module):
         inv[order] = torch.arange(len(order), device=order.device)
         return ys.index_select(0, inv)
 
+    @torch.no_grad()
+    def update_bias(self, load, u):
+        """b_i += u * sign(mean_load - load_i); load [E] = this step's token fractions (sums to 1)."""
+        self.route_bias += u * torch.sign(1.0 / self.n - load.to(self.route_bias))
+
+    @torch.no_grad()
+    def revive(self, e, src, noise):
+        """Copy expert ``src`` (and its router row) into ``e`` plus gaussian noise of ``noise`` x weight std."""
+        for pe, ps in zip(self.experts[e].parameters(), self.experts[src].parameters()):
+            pe.copy_(ps + noise * ps.std() * torch.randn_like(ps))
+        r = self.router.weight
+        r[e].copy_(r[src] + noise * r[src].std() * torch.randn_like(r[src]))
+
     def forward(self, x, ids=None, valid=None):
         B, L, d = x.shape
         flat = x.reshape(-1, d)
-        logits = self.router(flat).float()
-        probs = logits.softmax(-1)
         fresh = ids is None
-        ids = probs.argmax(-1) if fresh else ids.reshape(-1)
+        rin = flat
+        if fresh and self.jitter > 0 and self.training:
+            rin = flat * (1 + self.jitter * (2 * torch.rand_like(flat) - 1))
+        logits = self.router(rin).float()
+        probs = logits.softmax(-1)
+        if not fresh:
+            ids = ids.reshape(-1)  # forced routing: the selection bias is not applied
+        elif self.balance == "bias":
+            ids = (logits + self.route_bias).argmax(-1)  # bias steers selection only; gate stays unbiased
+        else:
+            ids = probs.argmax(-1)
         gate = probs.gather(1, ids[:, None])
         routed = self._grouped(flat, ids) if self._use_grouped(flat) else self._looped(flat, ids)
         out = self.shared(flat) + gate.to(routed.dtype) * routed
@@ -127,7 +153,12 @@ class MoEFFN(nn.Module):
             mean_p = (probs * v[:, None]).sum(0) / n
             lb = self.n * (frac * mean_p).sum()
             z = (torch.logsumexp(logits, -1) ** 2 * v).sum() / n
-            stats = (lb, z, frac.detach())
+            with torch.no_grad():  # router entropy: mean per-token, and of the mean distribution (valid tokens only)
+                p = probs.detach()
+                ent_tok = (-(p * logits.detach().log_softmax(-1)).sum(-1) * v).sum() / n
+                mp = (p * v[:, None]).sum(0) / n
+                ent_mean = -(mp * mp.clamp(min=1e-12).log()).sum()
+            stats = (lb, z, frac.detach(), ent_tok, ent_mean)
         return out.view(B, L, d), ids.view(B, L), stats
 
 
@@ -148,7 +179,7 @@ class Block(nn.Module):
         x = x + self.drop(y)
         if stats is None:  # reused routing: no fresh statistics (keep tuple structure checkpoint-friendly)
             z = x.new_zeros((), dtype=torch.float32)
-            stats = (z, z, torch.zeros(self.ffn.n, device=x.device))
+            stats = (z, z, torch.zeros(self.ffn.n, device=x.device), z, z)
         return x, ids, stats
 
 
@@ -179,20 +210,20 @@ class Backbone(nn.Module):
         for blk in self.prelude:
             x = self._run(blk, x, cos, sin)
         ids = [None if forced_ids is None else forced_ids[j] for j in range(cfg.n_core)]
-        lbs, zs, usage = [], [], []
+        lbs, zs, usage, ent_tok, ent_mean = [], [], [], [], []
         for loop in range(cfg.n_loops):
             x = x + self.loop_embed.weight[loop]
             for j, blk in enumerate(self.core):
-                x, ids_j, (lb, z, frac) = self._run(blk, x, cos, sin, ids[j], valid)
+                x, ids_j, (lb, z, frac, et, em) = self._run(blk, x, cos, sin, ids[j], valid)
                 if ids[j] is None:  # first pass: routing decision (and its aux losses) happens here
                     ids[j] = ids_j
-                    lbs.append(lb), zs.append(z), usage.append(frac)
+                    lbs.append(lb), zs.append(z), usage.append(frac), ent_tok.append(et), ent_mean.append(em)
                 elif loop == 0:     # forced ids: report them, no balance statistics to optimise
-                    usage.append(frac)
+                    usage.append(frac), ent_tok.append(et), ent_mean.append(em)
         for blk in self.coda:
             x = self._run(blk, x, cos, sin)
         zero = x.new_zeros((), dtype=torch.float32)
         aux = {"lb": torch.stack(lbs).mean() if lbs else zero,
                "z": torch.stack(zs).mean() if zs else zero,
-               "usage": torch.stack(usage)}
+               "usage": torch.stack(usage), "ent_tok": torch.stack(ent_tok), "ent_mean": torch.stack(ent_mean)}
         return self.norm(x), torch.stack(ids), aux

@@ -27,9 +27,12 @@ class ModelConfig:
     n_shanten_classes: int = 10  # shanten -1..8 (clamped), shifted by +1
     n_outcome_classes: int = 10
     grad_checkpoint: bool = False
+    moe_balance: str = "loss"   # "loss": Switch balance loss; "bias": aux-loss-free per-expert selection bias
     omniscient: bool = False    # model consumes `hands4` (critic-side input); player view ignores it
 
     def __post_init__(self):
+        if self.moe_balance not in ("loss", "bias"):
+            raise ValueError(f"moe_balance must be 'loss' or 'bias', got {self.moe_balance!r}")
         self.q_range = tuple(self.q_range)
         if self.ffn_hidden == 0:
             self.ffn_hidden = max(64, round(8 * self.d_model / 3 / 64) * 64)

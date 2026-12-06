@@ -105,6 +105,12 @@ DEFAULTS = {
               "min_lr_ratio": 0.1, "decay_frac": 0.2},
     # system: low_priority -> BELOW_NORMAL (Windows) / nice 10 (Linux) for trainer + loader workers;
     # torch_threads -> torch.set_num_threads in the trainer (loader workers always use 1; 0 = leave torch default).
+    # moe: balance "loss" (Switch loss, default) | "bias" (aux-loss-free selection bias, Switch weight forced to 0);
+    # bias_update = u in b_i += u*sign(mean_load - load_i); jitter_steps/jitter_eps = router-input noise early on;
+    # revive_below > 0 = copy the busiest expert into any expert whose share over the last log window is below it
+    # (after optim.warmup_steps); warn_below = log warning threshold on per-expert token share.
+    "moe": {"balance": "loss", "bias_update": 1e-3, "jitter_steps": 0, "jitter_eps": 0.01,
+            "revive_below": 0.0, "revive_noise": 0.01, "warn_below": 0.02},
     "system": {"low_priority": True, "torch_threads": 4},
     "train": {"max_steps": 1000, "tokens_per_step": 131072, "eval_every": 500, "ckpt_every": 500, "keep_last": 3,
               "log_every": 10, "amp": "auto", "compile": False, "device": "auto", "seed": 0, "max_minutes": 0.0},
@@ -227,10 +233,14 @@ class Trainer:
         np.random.seed(t["seed"])
         random.seed(t["seed"])
         mcfg = dict(cfg["model"])
+        mcfg["moe_balance"] = cfg["moe"]["balance"]
         self.mcfg = preset(mcfg.pop("preset"), **mcfg)
         self.model = MahjongModel(self.mcfg).to(self.device)
         self.fwd = torch.compile(self.model) if t["compile"] else self.model
         self.lcfg = LossConfig(**cfg["loss"])
+        if cfg["moe"]["balance"] == "bias":
+            self.lcfg.w_lb = 0.0  # the bias replaces the Switch loss; z-loss stays
+        self._share_win, self._share_n = 0.0, 0
         self.opts = build_optimizers(self.model, o)
         sched = lambda s: lr_scale(s, o, t["max_steps"])  # noqa: E731
         self.scheds = {k: torch.optim.lr_scheduler.LambdaLR(v, sched) for k, v in self.opts.items()}
@@ -345,16 +355,30 @@ class Trainer:
         for b in window:
             denoms = add_denoms(denoms, denominators(b))
         acc, padded = {}, sum(b["attention_mask"].numel() for b in window)
-        for b in window:
+        mo = self.cfg["moe"]
+        jit = mo["jitter_eps"] if self.step < mo["jitter_steps"] else 0.0
+        cores = [blk.ffn for blk in self.model.backbone.core]
+        for f in cores:
+            f.jitter = jit
+        usage = ent_tok = ent_mean = 0.0
+        for b, ntok in zip(window, [int(x["attention_mask"].sum()) for x in window]):
             b = to_device(b, self.device)
             with self._autocast():
                 out = self.fwd(b)
                 loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl, denoms)
             self.scaler.scale(loss).backward()
+            usage = usage + out["usage"].detach().float() * ntok  # token-weighted over the window
+            ent_tok = ent_tok + out["ent_tok"].detach().float() * ntok
+            ent_mean = ent_mean + out["ent_mean"].detach().float() * ntok
             terms["total"] = loss.detach()
             for k, v in terms.items():  # stays on device; one host fetch per optimizer step
                 acc[k] = acc[k] + v if k in acc else v
         acc = dict(zip(acc, torch.stack([v.float() for v in acc.values()]).tolist())) if acc else acc
+        share, ent_tok, ent_mean = usage / tokens, ent_tok / tokens, ent_mean / tokens
+        if mo["balance"] == "bias":  # after-step selection-bias update from this window's loads (device-only)
+            for f, load in zip(cores, share):
+                f.update_bias(load, mo["bias_update"])
+        sh = share.cpu()
         for opt in self.opts.values():
             self.scaler.unscale_(opt)
         gn = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"]))
@@ -379,9 +403,40 @@ class Trainer:
                "grad_norm": gn, "lr_adamw": self.opts["adamw"].param_groups[0]["lr"],
                "tokens": tokens, "tokens_per_s": tokens / dt, "padded_tokens_per_s": padded / dt, "step_s": dt,
                "microbatches": len(window)}
+        rec["moe/share"] = sh.round(decimals=4).tolist()
+        rec["moe/ent_tok"] = ent_tok.cpu().round(decimals=4).tolist()
+        rec["moe/ent_mean"] = ent_mean.cpu().round(decimals=4).tolist()
+        rec["moe/min_share"], rec["moe/max_share"] = float(sh.min()), float(sh.max())
+        if ok:
+            self._share_win = self._share_win + sh
+            self._share_n += 1
         if self.device.type == "cuda":
             rec["mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
         return rec
+
+    def revive_dead(self, share):
+        """share [n_core, E] over the last log window. Returns list of (block, expert, source) revived."""
+        mo, done = self.cfg["moe"], []
+        for j, blk in enumerate(self.model.backbone.core):
+            for e in torch.nonzero(share[j] < mo["revive_below"]).flatten().tolist():
+                src = int(share[j].argmax())
+                if src == e:
+                    continue
+                blk.ffn.revive(e, src, mo["revive_noise"])
+                params = [*blk.ffn.experts[e].parameters(), blk.ffn.router.weight]
+                for opt in self.opts.values():  # stale momentum belongs to the old weights
+                    for p in params:
+                        opt.state.pop(p, None)
+                done.append((j, e, src))
+        return done
+
+    def warn_shares(self, share, where):
+        lo = self.cfg["moe"]["warn_below"]
+        for j, row in enumerate(torch.as_tensor(share).reshape(-1, torch.as_tensor(share).shape[-1])):
+            bad = torch.nonzero(row < lo).flatten().tolist()
+            if bad:
+                print(f"WARNING {where}: core block {j} experts {bad} below {lo:.0%} token share "
+                      f"({[round(float(row[e]), 4) for e in bad]})", flush=True)
 
     @torch.no_grad()
     def evaluate(self):
@@ -389,7 +444,7 @@ class Trainer:
         n_cls = 7
         S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0, "kan_forced": 0,
              "wt_n": np.zeros(3), "wt_c": np.zeros(3), "bit_n": np.zeros(n_cls), "bit_c": np.zeros(n_cls)}
-        terms_sum, usage, nb = {}, 0.0, 0
+        terms_sum, usage, nb, ent_t, ent_m = {}, 0.0, 0, 0.0, 0.0
         for cpu in self.val_batches():
             b = to_device(cpu, self.device)
             with self._autocast():
@@ -415,6 +470,8 @@ class Trainer:
             for k, v in terms.items():
                 terms_sum[k] = terms_sum.get(k, 0.0) + float(v)
             usage = usage + out["usage"].float().cpu().numpy()
+            ent_t = ent_t + out["ent_tok"].float().cpu().numpy()
+            ent_m = ent_m + out["ent_mean"].float().cpu().numpy()
             nb += 1
         div = lambda a, b: float(a / b) if b else None  # noqa: E731
         names = ["forced", "all_last", "call", "riichi", "push_fold", "near_tenpai", "extra"]
@@ -429,6 +486,10 @@ class Trainer:
         for k, v in terms_sum.items():
             rec[f"val/{k}"] = v / max(nb, 1)
         rec["val/expert_usage"] = (usage / max(nb, 1)).round(4).tolist()
+        rec["val/router_ent_tok"] = (ent_t / max(nb, 1)).round(4).tolist()
+        rec["val/router_ent_mean"] = (ent_m / max(nb, 1)).round(4).tolist()
+        if nb:
+            self.warn_shares(usage / nb, "val")
         self.model.train()
         return rec
 
@@ -513,6 +574,15 @@ class Trainer:
                     break
                 continue
             if self.step % t["log_every"] == 0 or self.step == 1:
+                win = self._share_win / max(self._share_n, 1)
+                self._share_win, self._share_n = 0.0, 0
+                if torch.is_tensor(win):
+                    self.warn_shares(win, f"train step {self.step}")
+                    if self.cfg["moe"]["revive_below"] > 0 and self.step > self.cfg["optim"]["warmup_steps"]:
+                        revived = self.revive_dead(win)
+                        if revived:
+                            rec["moe/revived"] = revived
+                            print(f"  revived (block, expert, source): {revived}", flush=True)
                 self.log(rec)
                 print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f} "
                       f"gn {rec['grad_norm']:.2f} {rec['tokens_per_s']/1e3:.1f}k tok/s", flush=True)
