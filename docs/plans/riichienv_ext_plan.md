@@ -286,3 +286,11 @@ C uses A's seeding API; E uses C (+F optionally); H uses C's poll/step format.
 - 2026-12-06: Fork published per user: remote `sevoii` = https://github.com/Sevoii/RiichiEnv; pushed roboichi/base
   (080384b) as branch `roboichi/base` (Sevoii main untouched; it has upstream PR #284 not yet in our base).
   third_party/RiichiEnv added to RoboIchi as a submodule tracking that branch.
+- 2026-12-06: Fork: local `main` created from Sevoii/main (has upstream PR #284), merged roboichi/base -> f5ac4a7;
+  1134 py + 349 cargo pass, clippy clean; pushed to Sevoii main (fast-forward). Fork checkout now on main. Removed merged
+  worktrees (fork: wall/results/stablewall; RoboIchi: vecenv/arena/spapprox). wp/spapprox parked as a branch.
+- 2026-12-06: WP-H round 3 (f7331ed): strict forced-mask check via new libriichi PlayerState.legal_mask, finite-Q on
+  legal intersection, guard last-max tie-break, generic Agent.check_rule hook in roboichi/arena (written by the WP-H
+  coder; trivial no-op hook, no libriichi-derived logic — accepted, noted for clean-room record), synthetic legacy-order
+  chankan tests. 40 tests pass; strict arena 100/100. Codex re-review -> WPH_REVIEW_V3.md.
+- 2026-12-06: ext/integration retested against fork main f5ac4a7: 91 py + 32 cargo pass. Submodule now tracks Sevoii main (f5ac4a7). Pulled user's GitHub update of roboichi/base (df15749, upstream #284; same tree as main).
