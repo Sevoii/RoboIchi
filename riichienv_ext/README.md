@@ -283,7 +283,7 @@ REVEAL / URA none. Player-view dora/aka features are zero in the omniscient view
    ranks; bakaze / kyoku are recovered from `round_idx = bakaze*4 + kyoku-1`.
 8. REVEAL / URA tokens are flushed at `end_kyoku`, after *all* ROUND_END tokens (so a double ron is two consecutive
    ROUND_ENDs, then REVEAL a, [URA a], REVEAL b, [URA b]). A ron winner's revealed hand includes the winning tile.
-   Tenpai reveals (exhaustive draw only) are in view order. No REVEAL for a kyuushu declarer or for nagashi mangan.
+   Tenpai reveals (exhaustive draw only) are in view order. A kyuushu declarer's hand (14 tiles incl. the draw) is revealed after ROUND_END(kyuushu), as `REVEAL` without the winner flag. No REVEAL for nagashi mangan.
 9. **Tenpai set at an exhaustive draw** comes from the public noten payments (deltas) and only falls back to the tracked
    hands when nothing was paid (all or nobody tenpai). The tracked hands (shanten 0) agree with the payments on
    31702 of 31704 draws in two shards; both exceptions are 1-seat differences.
@@ -300,6 +300,42 @@ REVEAL / URA none. Player-view dora/aka features are zero in the omniscient view
 16. GAME_START carries the absolute starting seat in `actor` (player view); `GAME_END` has the leftover-stick-adjusted
     final scores (matches `g_final_scores` on every fixture game).
 
+### Live play: `LiveTokenizer` (VecEnv adapter)
+
+`X.LiveTokenizer(n_games, aux=False)` drives one player tokenizer per (game, seat) plus one omniscient tokenizer per
+game from `VecEnv.poll(omniscient=True)` (the omniscient stream feeds all five tokenizers; `poll()` without
+`omniscient=True` is rejected). Protocol, one cycle:
+
+```python
+p = env.poll(omniscient=True)
+pos = live.observe(p)          # int32[n_decisions]: token index the policy reads its logits at
+#   (g, s, ...) = p["game_idx"][i], p["seat"][i];  tok = live.tokens(g, s, max_len=2048)
+#   logits position in `tok` = pos[i] - tok["pos_shift"][0]   (shift != 0 only after truncation)
+actions = policy(...)
+live.set_actions(actions)      # same int16 array as for env.step; held, NOT tokenized yet
+env.step(actions)
+```
+
+What `observe` does, in this order: (1) slots with `new_game` are reset (tokenizers, held answers); (2) the
+resolutions of the previous step arrive (`res_*`): the held answers of EXECUTED and ABORTED resolutions are pushed
+(`push_action` -> ACT token right after the decision-position token, decision row recorded), PREEMPTED ones are
+dropped (**no ACT token, no decision**, as in the shards); (3) the new omniscient event rows are pushed. Holding
+is necessary because a response window is only resolved by the engine after all answers are in, and the action
+insertion rule needs the ACT token *before* the next event-derived token. An ABORTED ron (three rons while
+`sanchaho_is_draw`) is pushed as the ron the seat chose, which yields ACT_AGARI / target 43 / ROUND_END(sanchahou) --
+the shard tokenization after the sanchahou relabel. A kan answer is two-staged by the engine: the kan-select row's
+position is a *tentative* ACT_KAN (`tokens(g, s)` returns the sequence ending with it while that row is open); it
+becomes real when the resolution of the pair arrives. Other seats' answers of that window stay held meanwhile.
+`tokens(game, seat=None|0..3, drop_rounds, max_len, suit_perm, seed)`, `n_tokens`, `ended`, `final_scores` as for the
+streaming `Tokenizer`.
+
+Parity: `tests/py/test_live.py` plays VecEnv games (random and call-greedy policies, auto-reset slots, `reset_game`),
+records the finished logs, and compares live tokens (4 seats + omniscient) and the positions the policy was given with
+`tokenize_game(encode_events(log), shard-style decision rows)`; constructed windows (chi preempted by pon, pon
+preempted by ron, double ron, daiminkan vs chi, sanchahou aborted and allowed) are checked structurally as well.
+Known limitation (shared with the shards): the sanchahou rule counts three *legal* rons on the last discard, so an
+exhaustive draw / suufon on a discard that three seats could have ronned (and all passed) is classified sanchahou.
+
 ### Tests, build
 
 ```
@@ -312,11 +348,10 @@ python tests/py/make_golden.py       # regenerate tests/fixtures/golden_games.np
 `tests/py/test_tokenizer.py` covers: Rust == Python reference on the 50-game fixture (all views), every shard decision
 row -> exactly one position / matching next token / unchanged mask (fixture + 2 full shards), golden sequences
 (riichi, chi, pon, ankan/kakan/daiminkan + rinshan, double ron, chankan single / double, riichi-discard response
-window with pass and ron, kyuushu, suufon, suucha, sanchahou, suukaikan, nagashi incl. a synthetic two-qualifier
+window with pass and ron, kyuushu (+ declarer REVEAL), suufon, suucha, sanchahou, suukaikan, nagashi incl. a synthetic two-qualifier
 round, West extension, GAME_END), streaming == batch (rows and mjai dicts, prefix stability), no-leak (randomised
 hidden tiles), seat rotation, suit swap (all 6 permutations, all token fields, dora/mask exhaustive), truncation
 framing and cap, ryukyoku classification over 3 full shards with deltas cross-check, RiichiEnv random games through
 `push_mjai` (ryukyoku reasons), throughput.
-TODO (WP-C): "VecEnv live == shards" and the preempted-response replay test.
 The Python tests import `riichienv` (the fork, branch `roboichi/base`, built with `maturin build` from
 `third_party/RiichiEnv`) for `WallLayout`, `round_wall` and the single-env reference.

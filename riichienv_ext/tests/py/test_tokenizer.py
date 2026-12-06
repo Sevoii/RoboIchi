@@ -309,14 +309,16 @@ def find_end(out, outcome, nth=0):
 def test_golden_abortive_draws():
     out = tok(golden.load("g_kyuushu"), 0)  # own declaration
     i = find_end(out, "kyuushu")
-    assert seq(out, i - 2, i + 1) == ["SELF_DRAW 9s", "ACT_RYUKYOKU", "ROUND_END a0 kyuushu"]
+    assert seq(out, i - 2, i + 2) == ["SELF_DRAW 9s", "ACT_RYUKYOKU", "ROUND_END a0 kyuushu", "REVEAL a0"]
+    assert out["reveal"][i + 1].sum() == 14 and out["reveal"][i + 1][:34].sum() == 14
     assert out["dec_target"][np.flatnonzero(out["dec_pos"] == i - 2)[0]] == 44
     out = tok(golden.load("g_kyuushu"), 1)  # somebody else's: OPP_DRAW then ROUND_END
     i = find_end(out, "kyuushu")
-    assert seq(out, i - 1, i + 1) == ["OPP_DRAW a3", "ROUND_END a3 kyuushu"]
+    assert seq(out, i - 1, i + 3) == ["OPP_DRAW a3", "ROUND_END a3 kyuushu", "REVEAL a3", "ROUND_START a1 ->3 4m"]
     out = tok(golden.load("g_kyuushu"))
     i = find_end(out, "kyuushu")
-    assert seq(out, i - 1, i + 1) == ["OPP_DRAW a0 9s", "ROUND_END a0 kyuushu"]
+    assert seq(out, i - 1, i + 3) == ["OPP_DRAW a0 9s", "ROUND_END a0 kyuushu", "REVEAL a0", "ROUND_START a2 4m"]
+    assert out["reveal"][i + 1][27 - 27 + 18 + 8] >= 1  # the declarer's 9s is in the revealed hand
     out = tok(golden.load("g_suufon"), 0)
     i = find_end(out, "suufon")
     assert seq(out, i - 3, i + 1) == ["OPP_TURN a1 N", "OPP_TURN a2 N", "OPP_TURN a3 N", "ROUND_END suufon"]

@@ -570,6 +570,8 @@ class Ref:
             if nag >> s & 1:
                 fl |= 1 << (8 + self.rel(s))
         self.emit(K_ROUND_END, i, actor=self.rel(actor), sub=sub, flags=fl, num="round_end", deltas=deltas)
+        if sub == O_KYUUSHU:
+            self.reveals.append((actor, self.H[i][actor][:], False, [NONE] * 5))
         for q in range(4):
             s = self.abs_of(q)
             if tenpai >> s & 1:

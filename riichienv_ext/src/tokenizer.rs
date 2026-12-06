@@ -1291,6 +1291,11 @@ impl Tokenizer {
             }
         }
         self.emit_round_end(t, &o.deltas);
+        // the kyuushu declarer shows the hand (public in the real game)
+        if sub_k == sub::O_KYUUSHU {
+            let s = actor as usize;
+            self.reveals.push(RevealJob { seat: actor, hand: self.r.hands[s], winner: false, ura: [NONE; 5] });
+        }
         // tenpai reveals in view order (relative seats), so that a game tokenizes identically up to rotation
         for i in 0..4 {
             let s = self.abs_of(i);
