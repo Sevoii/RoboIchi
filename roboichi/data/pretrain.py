@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import islice
 from numbers import Integral
-from pathlib import Path
 
 import numpy as np
 import torch
