@@ -24,6 +24,20 @@ Baseline (from M7): base ~21k tok/s (~5 TFLOPS achieved, ~20% of the card), prox
    add a regression test where the change is non-trivial. Report before/after tokens/s and peak memory for proxy and
    base (base at ~16k tok/batch and the best batch size found).
 
+## M. MoE health (same branch, after S)
+- Monitoring: per core block, per-expert token fraction (train, every log interval; val at eval), router entropy
+  (mean per-token and of the mean distribution), max/min share; warning in the log when any expert < 2% share.
+- Option `moe.balance = "loss" | "bias"` (default "loss" = current Switch loss + z-loss). "bias" = auxiliary-loss-free
+  balancing: a non-learned per-expert bias added to router logits for top-1 *selection only* (not to the gate
+  weight), updated after each optimizer step by `b_i += u * sign(mean_load - load_i)` (u ~ 1e-3, config); z-loss kept;
+  Switch loss weight 0 in this mode. Bias is part of the checkpoint and of forced-id/routing-replay semantics
+  (selection with forced ids ignores the bias).
+- Router jitter: optional multiplicative noise on router input during the first `moe.jitter_steps` (default 0 = off).
+- Dead-expert revival: optional; after warmup, an expert with < `moe.revive_below` share (default 0 = off) over the
+  last log window gets its weights copied from the busiest expert of the same block plus small noise; logged.
+- Tests: bias update direction and balance on a skewed synthetic router; bias not applied to gates; checkpoint
+  round-trip of bias; revival copies weights and is logged; monitoring keys present.
+
 ## T. Proxy sweeps (after S is merged)
 - Each run: `proxy` preset, fixed **100M training tokens** (~20-25 min), same seed, same fixed val subset, eval every
   ~10M tokens. Selection metric: weighted policy NLL on val at the end (tie-break: weighted accuracy, hard-class
@@ -32,6 +46,7 @@ Baseline (from M7): base ~21k tok/s (~5 TFLOPS achieved, ~20% of the card), prox
   1. LR: scale Muon LR and AdamW LR together by {0.5, 1, 2, 4} x current (4 runs).
   2. tokens per optimizer step: {65k, 131k, 262k} (2 new runs).
   3. Aux loss weight multiplier (all aux heads together): {0, 0.5, 1, 2} x current (3 new runs).
+  3b. MoE balancing: `moe.balance = "bias"` vs the loss (1 run + 1 with jitter if bias run shows early imbalance).
   4. Warmup length and final LR fraction only if 1-3 show instability (optional, <= 2 runs).
 - Then a short **base transfer check**: 2 runs of ~30 min at the chosen LR and 0.5x of it, to confirm the proxy LR
   transfers (Muon LR is roughly width-independent, but verify).
