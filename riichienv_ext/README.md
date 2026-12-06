@@ -272,6 +272,14 @@ never pushed. Helpers: `X.shanten_counts(counts34, n_melds)`, `X.waits_counts(..
 
 ### Output arrays (length `L` = tokens, `D` = decisions, view = player or omniscient)
 
+The Python pretraining collator reserves kind ID `255` for PAD and returns a boolean
+attention mask. The tokenizer itself never emits PAD.
+
+`dec_class` is a `u8[D]` bitfield. Bits 0 through 6 are FORCED, ALL_LAST, CALL, RIICHI,
+PUSH_FOLD, NEAR_TENPAI, and EXTRA. Forced decisions have weight zero. Other decisions
+have base weight one or two, with two assigned when any class bit is set, and an extra
+weight can raise that value.
+
 | key | dtype / shape | meaning |
 |---|---|---|
 | `kind` | u8 `[L]` | token kind, see below |
