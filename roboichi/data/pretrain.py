@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stream token sequences and build length-bucketed PyTorch batches.
+
+Each worker caches one decompressed shard (budget up to 0.5 GB per worker)
+plus a bounded window of tokenized sequences and prefetched batches.
+"""
+
+from dataclasses import dataclass
+from functools import partial
+from itertools import islice
+from numbers import Integral
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+
+from bot.shard_dataset import Shard
+from riichienv_ext import ACTION_COUNT, tokenize_game
+from .index import SPLITS, load_index
+
+PAD_KIND = 255
+TOKEN_FIELDS = ("kind", "actor", "target", "tile", "tile2", "sub", "round_idx", "turn",
+                "flags", "meld", "numeric", "hand", "reveal", "hands4")
+SENTINEL_FIELDS = {"kind", "actor", "target", "tile", "tile2", "sub", "meld"}
+
+
+def _shuffled_games(rows, rng, buffer_size):
+    if buffer_size == 0 or buffer_size >= len(rows):
+        yield from rng.permutation(rows)
+        return
+    pending = rows[:buffer_size].copy()
+    for row in rows[buffer_size:]:
+        position = rng.integers(buffer_size)
+        yield pending[position]
+        pending[position] = row
+    yield from rng.permutation(pending)
+
+
+class PretrainDataset(IterableDataset):
+    """Yield one tokenizer dict per seat, with an optional nested omniscient dict.
+
+    Train uses bounded within-shard game shuffling (zero means a full
+    permutation). Evaluation has a fixed order and a fixed random seat per
+    game. Capture distributed rank in the parent before workers are spawned.
+    Call set_epoch before starting a new loader iterator.
+
+    The stream is deterministic per (seed, epoch) for a fixed num_workers and
+    world_size; changing either reassigns shards. ``max_len`` truncation drops
+    whole earliest rounds but always keeps the last round, so a sequence may
+    slightly exceed ``max_len`` (never observed in the corpus: max 2140 tokens).
+    ``shuffle_buffer=0`` (default) fully permutes each shard's games; shards are
+    contiguous time slices, so a small buffer would correlate batches.
+    """
+
+    def __init__(self, index_path, split, views=("player",), seat="random", suit_perm="random",
+                 history_dropout=0.15, max_len=2048, aux=True, shuffle_buffer=0,
+                 seed=0, epoch=0, extra_weights_fn=None):
+        super().__init__()
+        views = (views,) if isinstance(views, str) else tuple(views)
+        if views not in (("player",), ("player", "omniscient"), ("omniscient", "player"),
+                         ("omniscient",)):
+            raise ValueError("views must contain player, omniscient, or both")
+        if seat not in ("random", "all") and (
+            isinstance(seat, bool) or not isinstance(seat, Integral) or not 0 <= seat < 4
+        ):
+            raise ValueError("seat must be random, all, or an integer from 0 to 3")
+        if split not in SPLITS:
+            raise ValueError(f"Unknown split: {split}")
+        if shuffle_buffer < 0 or seed < 0 or epoch < 0 or max_len < 1 or not 0 <= history_dropout <= 1:
+            raise ValueError("Invalid seed, epoch, shuffle buffer, max length, or dropout")
+        index = load_index(index_path)
+        self.root = Path(str(index["shards_dir"]))
+        selected = index["keep"] & (index["split"] == SPLITS[split])
+        shard_ids = index["shard"][selected]
+        locals_ = index["local"][selected]
+        ends = np.searchsorted(shard_ids, np.arange(len(index["shards"]) + 1))
+        self.shards = [(str(name), locals_[a:b]) for name, a, b in
+                       zip(index["shards"], ends[:-1], ends[1:], strict=True) if a != b]
+        self.train = split == "train"
+        self.views = views
+        self.seat = int(seat) if isinstance(seat, Integral) else seat
+        self.suit_perm = suit_perm if self.train else None
+        self.history_dropout = history_dropout if self.train else 0.0
+        self.max_len = max_len
+        self.aux = aux
+        self.shuffle_buffer = shuffle_buffer
+        self.seed = seed
+        self._epoch = torch.tensor(epoch, dtype=torch.int64).share_memory_()
+        self.extra_weights_fn = extra_weights_fn
+        distributed = torch.distributed.is_initialized()
+        self.rank = torch.distributed.get_rank() if distributed else 0
+        self.world_size = torch.distributed.get_world_size() if distributed else 1
+
+    @property
+    def epoch(self):
+        return int(self._epoch.item())
+
+    def set_epoch(self, epoch):
+        if epoch < 0:
+            raise ValueError("epoch must be nonnegative")
+        self._epoch.fill_(epoch)
+
+    def __iter__(self):
+        worker = get_worker_info()
+        worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
+        slot = self.rank + self.world_size * worker_id
+        slots = self.world_size * workers
+        epoch = self.epoch if self.train else 0
+        order = np.arange(len(self.shards))
+        if self.train:
+            np.random.default_rng([self.seed, epoch]).shuffle(order)
+        for i in order[slot::slots]:
+            name, rows = self.shards[i]
+            rng = np.random.default_rng([self.seed, epoch, int(i), 1])
+            games = _shuffled_games(rows, rng, self.shuffle_buffer) if self.train else iter(rows)
+            shard = Shard(self.root / name)
+            try:
+                for local in games:
+                    game = shard.game(int(local))
+                    game_rng = np.random.default_rng([self.seed, epoch, int(i), int(local), 2])
+                    opts = dict(seed=int(game_rng.bit_generator.random_raw()), suit_perm=self.suit_perm,
+                                history_dropout=self.history_dropout, max_len=self.max_len)
+                    both = len(self.views) == 2
+                    if "omniscient" in self.views:
+                        omni = tokenize_game(game, omniscient=True, **opts)
+                        if not both:
+                            yield omni
+                            continue
+                    if self.seat == "all":
+                        seats = range(4)
+                    elif self.seat == "random":
+                        seats = (int(game_rng.integers(4)),)
+                    else:
+                        seats = (self.seat,)
+                    weights = self.extra_weights_fn(game) if self.extra_weights_fn else None
+                    for seat in seats:
+                        out = tokenize_game(game, seat=seat, aux=self.aux, extra_weights=weights, **opts)
+                        if both:
+                            out["omniscient"] = omni
+                        yield out
+            finally:
+                shard.close()
+                # Game arrays are zero-copy slices of the cached shard.
+                game = None
+
+
+def _padded(length, multiple):
+    return (length + multiple - 1) // multiple * multiple
+
+
+def collate_pretrain(batch, pad_to_multiple=64):
+    """Pad tokens and flatten decision arrays in batch order."""
+    if not batch or pad_to_multiple < 1:
+        raise ValueError("A nonempty batch and positive padding multiple are required")
+    lengths = np.array([len(sample["kind"]) for sample in batch])
+    width = _padded(int(lengths.max()), pad_to_multiple)
+    result = {"attention_mask": torch.from_numpy(np.arange(width)[None, :] < lengths[:, None])}
+    for key in TOKEN_FIELDS:
+        if key not in batch[0]:
+            continue
+        first = batch[0][key]
+        fill = PAD_KIND if key in SENTINEL_FIELDS else 0
+        padded = np.full((len(batch), width, *first.shape[1:]), fill, dtype=first.dtype)
+        for row, sample in enumerate(batch):
+            padded[row, :lengths[row]] = sample[key]
+        result[key] = torch.from_numpy(padded)
+
+    counts = [len(sample["dec_pos"]) for sample in batch]
+    result["dec_batch"] = torch.from_numpy(np.repeat(np.arange(len(batch), dtype=np.int64), counts))
+    for key in batch[0]:
+        if key.startswith(("dec_", "aux_")):
+            values = np.concatenate([sample[key] for sample in batch])
+            if key == "dec_mask":
+                values = values.view(np.int64)
+            elif key == "dec_weight":
+                values = values.astype(np.float32)
+            elif key in ("dec_pos", "dec_target"):
+                values = values.astype(np.int64)
+            result[key] = torch.from_numpy(values)
+    for key in ("n_dropped_rounds", "pos_shift"):
+        if key in batch[0]:
+            result[key] = torch.from_numpy(np.concatenate([sample[key] for sample in batch]))
+    if "omniscient" in batch[0]:
+        result["omniscient"] = collate_pretrain([sample["omniscient"] for sample in batch], pad_to_multiple)
+    return result
+
+
+def expand_dec_mask(mask):
+    """Expand signed int64 storage of legal-action bits to a bool[..., 46] tensor."""
+    bits = torch.arange(ACTION_COUNT, device=mask.device, dtype=torch.int64)
+    return ((mask.unsqueeze(-1) >> bits) & 1).bool()
+
+
+def _batch_lengths(sample, multiple):
+    primary = _padded(len(sample["kind"]), multiple)
+    critic = _padded(len(sample["omniscient"]["kind"]), multiple) if "omniscient" in sample else 0
+    return primary, critic
+
+
+@dataclass
+class _BucketedBatches(IterableDataset):
+    dataset: PretrainDataset
+    budget: int
+    multiple: int
+    window: int
+
+    def __iter__(self):
+        source = iter(self.dataset)
+        worker = get_worker_info()
+        ds = self.dataset
+        rng = np.random.default_rng([ds.seed, ds.epoch if ds.train else 0, ds.rank,
+                                     worker.id if worker else 0, 2])
+        while window := list(islice(source, self.window)):
+            batches = []
+            order = sorted((_batch_lengths(sample, self.multiple), i) for i, sample in enumerate(window))
+            batch = []
+            primary = critic = 0
+            for (length, omni_length), i in order:
+                needed = (max(primary, length) + max(critic, omni_length)) * (len(batch) + 1)
+                if batch and needed > self.budget:
+                    batches.append(batch)
+                    batch = []
+                    primary = critic = 0
+                batch.append(window[i])
+                primary, critic = max(primary, length), max(critic, omni_length)
+            if batch:
+                batches.append(batch)
+            if ds.train:  # length-sorted within the window; do not yield them length-monotone
+                rng.shuffle(batches)
+            yield from batches
+
+
+def make_loader(dataset, tokens_per_batch=32768, num_workers=0, pad_to_multiple=64,
+                bucket_size=128, pin_memory=True):
+    """Batch by padded token count, including the critic if present.
+
+    A single sequence larger than the budget is emitted alone. The bucket
+    window bounds sequence buffering independently of the game shuffle.
+    """
+    if min(tokens_per_batch, pad_to_multiple, bucket_size) < 1 or num_workers < 0:
+        raise ValueError("Invalid batch budget, padding, bucket size, or worker count")
+    buckets = _BucketedBatches(dataset, tokens_per_batch, pad_to_multiple, bucket_size)
+    return DataLoader(buckets, batch_size=None, num_workers=num_workers,
+                      collate_fn=partial(collate_pretrain, pad_to_multiple=pad_to_multiple),
+                      pin_memory=pin_memory, persistent_workers=num_workers > 0,
+                      prefetch_factor=1 if num_workers else None)

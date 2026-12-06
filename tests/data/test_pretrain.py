@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+import hashlib
+import os
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from bot.shard_dataset import Shard
+from riichienv_ext import KINDS, tokenize_game
+from roboichi.data.index import DATA_ROOT, build_index, load_index
+from roboichi.data.pretrain import PAD_KIND, PretrainDataset, collate_pretrain, expand_dec_mask, make_loader
+
+
+@pytest.fixture(scope="module")
+def sample_index(tmp_path_factory):
+    shards = Path(os.environ.get("ROBOICHI_SHARDS_SAMPLE", DATA_ROOT / "shards_sample"))
+    if not list(shards.glob("shard_*.npz")):
+        pytest.skip(f"Sample shards unavailable at {shards}")
+    index_dir = tmp_path_factory.mktemp("dataset_index")
+    build_index(shards, index_dir)
+    path = index_dir / "games.npz"
+    index = load_index(path)
+    selected = np.zeros_like(index["keep"])
+    for shard_id in range(len(index["shards"])):
+        for split in (0, 1):
+            rows = np.flatnonzero(index["keep"] & (index["shard"] == shard_id) & (index["split"] == split))
+            selected[rows[:4]] = True
+    index["keep"] = selected
+    np.savez(path, **index)
+    return path
+
+
+def signature(out):
+    return hashlib.sha256(out["kind"].tobytes() + out["hand"].tobytes() + out["tile"].tobytes()).digest()
+
+
+def test_determinism_and_augmentation(sample_index):
+    options = dict(split="train", seat=0, shuffle_buffer=3, seed=8, history_dropout=0, max_len=10000)
+    reference = PretrainDataset(sample_index, suit_perm=None, **options)
+    dataset = PretrainDataset(sample_index, **options)
+    plain = list(map(signature, reference))
+    trained = list(map(signature, dataset))
+    assert trained == list(map(signature, dataset))
+    assert len(trained) == len(plain)
+    assert trained != plain
+
+    reference.set_epoch(1)
+    assert list(map(signature, reference)) != plain
+    dataset.set_epoch(1)
+    assert list(map(signature, dataset)) != trained
+
+    val = PretrainDataset(sample_index, "val", seat="random", history_dropout=1, max_len=10000)
+    plain_val = PretrainDataset(sample_index, "val", seat="random", history_dropout=0,
+                                suit_perm=None, max_len=10000)
+    outputs = list(val)
+    assert outputs and all(out["n_dropped_rounds"].item() == 0 for out in outputs)
+    val.set_epoch(8)
+    assert list(map(signature, outputs)) == list(map(signature, val)) == list(map(signature, plain_val))
+
+    dropped = PretrainDataset(sample_index, "train", history_dropout=1, max_len=10000)
+    assert any(out["n_dropped_rounds"].item() > 0 for out in dropped)
+
+
+def test_worker_sharding_covers_each_seat(sample_index):
+    dataset = PretrainDataset(sample_index, "train", seat="all", suit_perm=None, history_dropout=0)
+    index = load_index(sample_index)
+    expected = Counter()
+    for shard_id, name in enumerate(index["shards"]):
+        shard = Shard(Path(str(index["shards_dir"])) / name)
+        try:
+            selected = index["keep"] & (index["split"] == 0) & (index["shard"] == shard_id)
+            for local in index["local"][selected]:
+                game = shard.game(int(local))
+                expected.update(signature(tokenize_game(game, seat=s)) for s in range(4))
+        finally:
+            shard.close()
+    loader = make_loader(dataset, num_workers=2, bucket_size=8, pin_memory=False)
+
+    def read_epoch():
+        signatures = []
+        for batch in loader:
+            for row, length in enumerate(batch["attention_mask"].sum(dim=1).tolist()):
+                signatures.append(signature({key: batch[key][row, :length].numpy()
+                                             for key in ("kind", "hand", "tile")}))
+        return signatures
+
+    actual = read_epoch()
+    assert Counter(actual) == expected
+    assert len(actual) == 4 * int((index["keep"] & (index["split"] == 0)).sum())
+    dataset.set_epoch(1)
+    second = read_epoch()
+    assert Counter(second) == expected and second != actual
+
+
+def test_collate_decisions_padding_critic_and_budget(sample_index):
+    dataset = PretrainDataset(sample_index, "train", views=("player", "omniscient"), seat="all")
+    source = iter(dataset)
+    samples = [next(source) for _ in range(5)]
+    source.close()
+    batch = collate_pretrain(samples)
+    b, width = batch["kind"].shape
+    assert b == 5 and width % 64 == 0
+    assert batch["hand"].shape == (b, width, 37)
+    assert batch["omniscient"]["hands4"].shape[2:] == (4, 37)
+    assert batch["attention_mask"].dtype == torch.bool
+    assert torch.all(batch["kind"][~batch["attention_mask"]] == PAD_KIND)
+    count = sum(len(s["dec_pos"]) for s in samples)
+    assert batch["dec_pos"].shape == (count,)
+    assert batch["aux_waits"].shape == (count, 3, 34)
+    assert batch["dec_weight"].dtype == torch.float32
+    assert batch["dec_mask"].dtype == torch.int64
+    legal = expand_dec_mask(batch["dec_mask"])
+    actions = batch["dec_target"]
+    rows = torch.arange(count)
+    assert legal.shape == (count, 46) and legal[rows, actions].all()
+
+    # Compare all actions against the next token, including the chi subtype.
+    expected_kind = torch.tensor(
+        [KINDS["ACT_DISCARD"]] * 37 + [KINDS["ACT_RIICHI"]] + [KINDS["ACT_CHI"]] * 3
+        + [KINDS[f"ACT_{name}"] for name in ("PON", "KAN", "AGARI", "RYUKYOKU", "PASS")]
+    )[actions]
+    select = batch["dec_kan_select"]
+    expected_kind[select] = KINDS["ACT_KAN_SELECT"]
+    nxt = batch["dec_batch"], batch["dec_pos"] + 1
+    assert torch.equal(batch["kind"][nxt].long(), expected_kind)
+    tile = (actions < 37) | select
+    assert torch.equal(batch["tile"][nxt][tile].long(), actions[tile])
+    chi = (actions >= 38) & (actions <= 40) & ~select
+    assert torch.equal(batch["sub"][nxt][chi].long(), actions[chi] - 38)
+
+    count_sequences = 0
+    for bucket in make_loader(dataset, tokens_per_batch=4096, bucket_size=13, pin_memory=False):
+        count_sequences += len(bucket["kind"])
+        cost = bucket["kind"].numel() + bucket["omniscient"]["kind"].numel()
+        assert cost <= 4096 or len(bucket["kind"]) == 1
+    assert count_sequences == 4 * len(list(PretrainDataset(sample_index, "train", seat=0)))

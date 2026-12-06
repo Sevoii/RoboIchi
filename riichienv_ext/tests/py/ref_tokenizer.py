@@ -290,6 +290,7 @@ class Ref:
         self.outcomes = []
         self.reveals = []
         dec_start = len(self.dec_out)
+        self.declared = set()
         n_acc = 0
         kans_before = [0] * 4
         for i in range(r0 + 1, r1 + 1):
@@ -299,6 +300,7 @@ class Ref:
             elif ty == DAHAI:
                 self.ev_dahai(i)
             elif ty == REACH:
+                self.declared.add(a)
                 if not self.omni and a == self.seat and not self.has_decs:
                     self.emit(K_ACT_RIICHI, i)
             elif ty == REACH_ACC:
@@ -621,12 +623,18 @@ class Ref:
         pos = len(self.toks) - 1
         all_last = self.bakaze >= 2 or (self.bakaze == 1 and self.kyoku >= 4)
         forced = bin(mask).count("1") == 1
-        w = 0 if forced else (2 if all_last else 1)
-        d = dict(pos=pos, target=act, mask=mask, kan_select=ks, weight=w, opp_tenpai=[0] * 3, waits=[0] * 3,
-                 shanten=0, outcome=0, row=k_)
+        discard = not ks and mask & ((1 << 37) - 1) and p not in self.declared
+        response = E[i][0] == DAHAI and E[i][1] != p
+        h = self.H[i]
+        shanten = shanten_ref(h[p][:34], len(self.M[i][p])) if self.aux or discard else 0
+        classes = (forced, all_last, not ks and response and mask & (31 << 38),
+                   not ks and mask & (1 << 37), discard and self.declared - {p},
+                   discard and shanten <= 1)
+        bits = sum(1 << bit for bit, applies in enumerate(classes) if applies)
+        w = 0 if forced else (2 if bits else 1)
+        d = dict(pos=pos, target=act, mask=mask, kan_select=ks, weight=w, dec_class=bits,
+                 opp_tenpai=[0] * 3, waits=[0] * 3, shanten=shanten, outcome=0, row=k_)
         if self.aux:
-            h = self.H[i]
-            d["shanten"] = shanten_ref(h[p][:34], len(self.M[i][p]))
             for q in range(1, 4):
                 o = (p + q) % 4
                 if sum(h[o][:34]) % 3 == 1:
@@ -711,6 +719,7 @@ class Ref:
         out["dec_target"] = np.array([d["target"] for d in D], np.uint8)
         out["dec_mask"] = np.array([d["mask"] for d in D], np.uint64)
         out["dec_kan_select"] = np.array([d["kan_select"] for d in D], bool)
+        out["dec_class"] = np.array([d["dec_class"] for d in D], np.uint8)
         out["dec_weight"] = np.array([d["weight"] for d in D], np.float16)
         if self.aux:
             out["aux_opp_tenpai"] = np.array([d["opp_tenpai"] for d in D], np.uint8).reshape(len(D), 3)

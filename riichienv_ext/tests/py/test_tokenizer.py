@@ -139,13 +139,11 @@ def check_decisions(game, seat, out):
     ok |= nks & (tgt == 44) & (nk == K["ACT_RYUKYOKU"]) & (pk == K["SELF_DRAW"])
     ok |= nks & (tgt == 45) & (nk == K["ACT_PASS"]) & np.isin(pk, [K["OPP_TURN"], K["OPP_CALL"]])
     assert ok.all(), [(int(i), int(act[i]), KIND_NAMES[pk[i]], KIND_NAMES[nk[i]]) for i in np.flatnonzero(~ok)[:5]]
-    # weights: forced 0, easy 1, all-last (South 4 or later: round_idx >= 7) non-forced 2
-    w = out["dec_weight"].astype(float)
+    classes = out["dec_class"]
     forced = np.bitwise_count(mask) == 1
-    all_last = out["round_idx"][pos] >= 7
-    assert (w[forced] == 0).all()
-    assert (w[~forced & ~all_last] == 1).all()
-    assert (w[~forced & all_last] == 2).all()
+    np.testing.assert_array_equal(classes & 1 != 0, forced)
+    np.testing.assert_array_equal(classes & 2 != 0, out["round_idx"][pos] >= 7)
+    np.testing.assert_array_equal(out["dec_weight"], np.where(forced, 0, np.where(classes, 2, 1)))
     return int(rewritten.sum())
 
 
@@ -924,6 +922,7 @@ def test_extra_weights_hook(fixture_games):
     ew[:] = 2
     hard = tok(game, 1, extra_weights=ew)
     forced = np.bitwise_count(base["dec_mask"]) == 1
+    assert (hard["dec_class"] == (base["dec_class"] | 64)).all()
     assert (hard["dec_weight"][forced] == 0).all()  # a forced decision always keeps weight 0
     assert (hard["dec_weight"][~forced] == 2).all()
     assert (base["dec_weight"][~forced] <= 2).all() and len(base["dec_weight"]) == n
@@ -1091,3 +1090,11 @@ def test_kyuushu_reveal_no_leak(fixture_games):
     out = tok(golden.load("g_kyuushu"), 0)
     i = int(np.flatnonzero((out["kind"] == K["ROUND_END"]) & (out["sub"] == 4))[0])
     assert np.array_equal(out["reveal"][i + 1], out["hand"][i])
+
+
+def test_fixture_covers_decision_classes(fixture_games):
+    bits = 0
+    for game in fixture_games:
+        for seat in range(4):
+            bits |= int(np.bitwise_or.reduce(tok(game, seat)["dec_class"], initial=0))
+    assert bits == 0x3f

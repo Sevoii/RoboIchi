@@ -272,6 +272,14 @@ never pushed. Helpers: `X.shanten_counts(counts34, n_melds)`, `X.waits_counts(..
 
 ### Output arrays (length `L` = tokens, `D` = decisions, view = player or omniscient)
 
+The Python pretraining collator reserves kind ID `255` for PAD and returns a boolean
+attention mask. The tokenizer itself never emits PAD.
+
+`dec_class` is a `u8[D]` bitfield. Bits 0 through 6 are FORCED, ALL_LAST, CALL, RIICHI,
+PUSH_FOLD, NEAR_TENPAI, and EXTRA. Forced decisions have weight zero. Other decisions
+have base weight one or two, with two assigned when any class bit is set, and an extra
+weight can raise that value.
+
 | key | dtype / shape | meaning |
 |---|---|---|
 | `kind` | u8 `[L]` | token kind, see below |
@@ -289,7 +297,7 @@ never pushed. Helpers: `X.shanten_counts(counts34, n_melds)`, `X.waits_counts(..
 | `dec_target` | u8 `[D]` | Mortal-46 action (0-45) or, for `dec_kan_select`, the de-red tile type 0-33 |
 | `dec_mask` | u64 `[D]` | the shard legal mask (kan-select: bits 0-33) |
 | `dec_kan_select` | bool `[D]` | |
-| `dec_weight` | f16 `[D]` | forced (one legal action) 0, easy 1, all-last / hint 2 |
+| `dec_weight` | f16 `[D]` | policy weight derived from the decision classes |
 | `aux_opp_tenpai` u8 `[D,3]`, `aux_waits` u8 `[D,3,34]`, `aux_shanten` i8 `[D]`, `aux_outcome` u8 `[D]` | | with `aux=True`: opponents (relative 1,2,3) tenpai flag and wait types, own shanten (hand incl. melds), round-outcome class (0 own tsumo, 1 own ron, 2 deal-in, 3 opp tsumo, 4 opp ron, 5 exhaustive tenpai, 6 exhaustive noten, 7 abortive, 8 nagashi (own), 9 nagashi (other)) |
 | `n_dropped_rounds` | i64 `[1]` | rounds cut off by dropout / cap |
 

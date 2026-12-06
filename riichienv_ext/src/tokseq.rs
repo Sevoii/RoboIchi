@@ -113,6 +113,7 @@ pub struct Output {
     pub dec_target: Vec<u8>,
     pub dec_mask: Vec<u64>,
     pub dec_kan_select: Vec<bool>,
+    pub dec_class: Vec<u8>,
     pub dec_weight: Vec<u16>, // f16 bits
     pub aux_opp_tenpai: Vec<u8>, // [D,3]
     pub aux_waits: Vec<u8>,      // [D,3,34]
@@ -239,6 +240,7 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
         out.dec_target.push(tgt);
         out.dec_mask.push(if ident { d.mask } else { perm_mask(d.mask, &p) });
         out.dec_kan_select.push(d.kan_select);
+        out.dec_class.push(d.class);
         out.dec_weight.push(f16_bits(d.weight as f32));
         if aux {
             out.aux_opp_tenpai.extend_from_slice(&d.opp_tenpai);
