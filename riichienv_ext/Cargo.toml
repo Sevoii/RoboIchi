@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 # Depend on the core WITHOUT its `python` feature: the Python module exposes
 # plain functions that duck-type RiichiEnv's Python objects, so we never register a
 # second copy of RiichiEnv's pyclasses.
-riichienv-core = { path = "C:/Users/a/PycharmProjects/RoboIchi/third_party/RiichiEnv/riichienv-core", default-features = false }
+riichienv-core = { path = "../third_party/RiichiEnv/riichienv-core", default-features = false }
 serde_json = "1.0"
 rayon = "1.10"
 rand = "0.10.1"
