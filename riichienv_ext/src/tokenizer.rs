@@ -1215,7 +1215,14 @@ impl Tokenizer {
         } else if r.last_core_ty == EV_DAHAI {
             let kan_players = r.kans.iter().filter(|&&k| k > 0).count();
             let n_kans: u32 = r.kans.iter().map(|&k| k as u32).sum();
-            if r.ron_choices.count_ones() == 3 || r.ron_legal.count_ones() == 3 {
+            // Three legal rons that were all passed on the very last discard are an exhaustive draw: that shows in
+            // the payments (sanchahou pays nothing; with 1-3 tenpai seats noten payments flow; with 4 tenpai the
+            // payments are zero as well, but then the discarder is tenpai too).
+            let legal3_last_pass = r.ron_choices.count_ones() < 3
+                && r.ron_legal.count_ones() == 3
+                && self.tiles_left() == 0
+                && (o.deltas.iter().any(|&d| d != 0) || (0..4).all(|s| self.is_tenpai(s)));
+            if !legal3_last_pass && (r.ron_choices.count_ones() == 3 || r.ron_legal.count_ones() == 3) {
                 (sub::O_SANCHAHOU, NONE)
             } else if r.last_discard_riichi && r.n_riichi == 3 {
                 // the 4th riichi declaration (no reach_accepted row is logged for it)

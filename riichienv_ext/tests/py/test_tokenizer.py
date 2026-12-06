@@ -956,3 +956,59 @@ def test_bad_rows_raise_not_panic():
         t.push_event(2, 9, 255, 5)  # bad actor
     with pytest.raises(ValueError):
         t.push_event(1)  # start_kyoku without its kyoku row
+
+
+def last_discard_triple_pass_game(discarder_tenpai, shard_labels=True):
+    """Synthetic exhaustive round: seats 1-3 are tenpai (tanki on 5m) and could ron the last discard (seat 1's 70th
+    draw... the discard 5m of seat 1 is ronnable by seats 2, 3, 0); all pass."""
+    ev = [{"type": "start_game"}]
+    tan = ["2m", "3m", "4m", "2p", "3p", "4p", "2s", "3s", "4s", "6p", "7p", "8p", "5m"]
+    hands = [list(tan), list(tan), list(tan), list(tan)]
+    if not discarder_tenpai:
+        hands[1] = ["1m", "9m", "1p", "9p", "1s", "9s", "E", "S", "W", "N", "P", "F", "2m"]
+    ev.append({"type": "start_kyoku", "bakaze": "E", "dora_marker": "9p", "kyoku": 1, "honba": 0, "kyotaku": 0,
+               "oya": 0, "scores": [25000] * 4, "tehais": hands})
+    for n in range(70):
+        s = n % 4
+        t = "5s" if n < 69 else "5m"  # non-terminal junk; the last draw is the tanki tile 5m
+        ev.append({"type": "tsumo", "actor": s, "pai": t})
+        ev.append({"type": "dahai", "actor": s, "pai": t, "tsumogiri": True})
+    ev.append({"type": "ryukyoku", "deltas": [0, 0, 0, 0] if discarder_tenpai else [1000, -3000, 1000, 1000]})
+    ev.append({"type": "end_kyoku"})
+    ev.append({"type": "end_game"})
+    return ev
+
+
+@pytest.mark.parametrize("discarder_tenpai", [True, False])
+def test_last_discard_triple_pass_is_exhaustive(discarder_tenpai):
+    ev = last_discard_triple_pass_game(discarder_tenpai)
+    # rows -> decisions: seats 0, 2, 3 had a legal ron on the last discard (bit 43) and passed
+    t = X.Tokenizer(seat=0)
+    n = len(ev)
+    last_dahai = max(i for i, e in enumerate(ev) if e["type"] == "dahai")
+    mask = (1 << 43) | (1 << 45)
+    for i, e in enumerate(ev):
+        t.push_mjai(e)
+        if i == last_dahai:
+            for s in (0, 2, 3):
+                t.push_action(s, 45, mask, False)
+    out = t.tokens()
+    r = find(out, ["ROUND_END"])
+    assert OUTCOME[out["sub"][r]] == "exhaustive", OUTCOME[out["sub"][r]]
+    assert out["kind"][r - 1] == K["ACT_PASS"]  # our pass is NOT rewritten to ACT_AGARI
+    assert out["dec_target"][-1] == 45
+
+
+def test_three_legal_rons_with_no_payments_before_the_last_discard_stay_sanchahou():
+    ev = last_discard_triple_pass_game(True)
+    # cut the round short: same decision pattern on an early discard (wall not empty) -> sanchahou (current rule)
+    cut = 2 + 2 * 8  # right after the 8th dahai
+    ev = ev[:cut] + [{"type": "ryukyoku", "deltas": [0, 0, 0, 0]}, {"type": "end_kyoku"}, {"type": "end_game"}]
+    t = X.Tokenizer(seat=0)
+    for i, e in enumerate(ev):
+        t.push_mjai(e)
+        if i == cut - 1:
+            for s in (1, 2, 3):
+                t.push_action(s, 45, (1 << 43) | (1 << 45), False)
+    out = t.tokens()
+    assert OUTCOME[out["sub"][find(out, ["ROUND_END"])]] == "sanchahou"
