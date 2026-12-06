@@ -331,7 +331,7 @@ REVEAL / URA none. Player-view dora/aka features are zero in the omniscient view
    ranks; bakaze / kyoku are recovered from `round_idx = bakaze*4 + kyoku-1`.
 8. REVEAL / URA tokens are flushed at `end_kyoku`, after *all* ROUND_END tokens (so a double ron is two consecutive
    ROUND_ENDs, then REVEAL a, [URA a], REVEAL b, [URA b]). A ron winner's revealed hand includes the winning tile.
-   Tenpai reveals (exhaustive draw only) are in view order. A kyuushu declarer's hand (14 tiles incl. the draw) is revealed after ROUND_END(kyuushu), as `REVEAL` without the winner flag. No REVEAL for nagashi mangan.
+   Tenpai reveals (exhaustive draw only) are in view order. A kyuushu declarer's hand (14 tiles incl. the draw) is revealed after ROUND_END(kyuushu), as `REVEAL` without the winner flag; the event stream does not carry that hand, it is derived from the tracked private state (so it appears only after the round-end token, never earlier, and is covered by the no-leak test). No REVEAL for nagashi mangan.
 9. **Tenpai set at an exhaustive draw** comes from the public noten payments (deltas) and only falls back to the tracked
    hands when nothing was paid (all or nobody tenpai). The tracked hands (shanten 0) agree with the payments on
    31702 of 31704 draws in two shards; both exceptions are 1-seat differences.
@@ -381,8 +381,12 @@ Parity: `tests/py/test_live.py` plays VecEnv games (random and call-greedy polic
 records the finished logs, and compares live tokens (4 seats + omniscient) and the positions the policy was given with
 `tokenize_game(encode_events(log), shard-style decision rows)`; constructed windows (chi preempted by pon, pon
 preempted by ron, double ron, daiminkan vs chi, sanchahou aborted and allowed) are checked structurally as well.
-Known limitation (shared with the shards): the sanchahou rule counts three *legal* rons on the last discard, so an
-exhaustive draw / suufon on a discard that three seats could have ronned (and all passed) is classified sanchahou.
+Classification precedence for a ryukyoku after a discard: three chosen rons (live) > 4th riichi declaration > suufon
+renda > suukaikan > the shard inference "three legal rons + an abort = sanchahou" > exhaustive. The inference is
+skipped for the last live discard when payments flow or all four seats are tenpai (three legal rons all passed =
+exhaustive draw). Only when the final class is sanchahou is our `pass` rewritten to ACT_AGARI. Remaining ambiguity
+(inherent to the data): an abort on a non-last discard that three seats could have ronned and that has no other
+public reason is read as sanchahou.
 
 ### Tests, build
 

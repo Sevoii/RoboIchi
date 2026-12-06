@@ -1215,27 +1215,29 @@ impl Tokenizer {
         } else if r.last_core_ty == EV_DAHAI {
             let kan_players = r.kans.iter().filter(|&&k| k > 0).count();
             let n_kans: u32 = r.kans.iter().map(|&k| k as u32).sum();
-            // Three legal rons that were all passed on the very last discard are an exhaustive draw: that shows in
-            // the payments (sanchahou pays nothing; with 1-3 tenpai seats noten payments flow; with 4 tenpai the
-            // payments are zero as well, but then the discarder is tenpai too).
-            let legal3_last_pass = r.ron_choices.count_ones() < 3
-                && r.ron_legal.count_ones() == 3
-                && self.tiles_left() == 0
+            // Precedence: three *chosen* rons (live) > reasons deterministic from public state (4th riichi,
+            // suufon renda, suukaikan) > the shard inference "three legal rons + abort = sanchahou" (only when
+            // nothing else explains the abort) > exhaustive. A last discard that three seats could ron and all
+            // passed is exhaustive: that shows in the payments (sanchahou pays nothing; with 1-3 tenpai seats noten
+            // payments flow; with 4 tenpai the payments are zero too, but then the discarder is tenpai as well).
+            let suufon = r.n_discards == 4
+                && !r.any_call
+                && r.first_discards[0] >= 27
+                && r.first_discards[0] <= 30
+                && r.first_discards.iter().all(|&t| t == r.first_discards[0]);
+            let legal3_is_exhaustive = self.tiles_left() == 0
                 && (o.deltas.iter().any(|&d| d != 0) || (0..4).all(|s| self.is_tenpai(s)));
-            if !legal3_last_pass && (r.ron_choices.count_ones() == 3 || r.ron_legal.count_ones() == 3) {
+            if r.ron_choices.count_ones() == 3 {
                 (sub::O_SANCHAHOU, NONE)
             } else if r.last_discard_riichi && r.n_riichi == 3 {
                 // the 4th riichi declaration (no reach_accepted row is logged for it)
                 (sub::O_SUUCHA, NONE)
-            } else if r.n_discards == 4
-                && !r.any_call
-                && r.first_discards[0] >= 27
-                && r.first_discards[0] <= 30
-                && r.first_discards.iter().all(|&t| t == r.first_discards[0])
-            {
+            } else if suufon {
                 (sub::O_SUUFON, NONE)
             } else if n_kans == 4 && kan_players >= 2 {
                 (sub::O_SUUKAIKAN, NONE)
+            } else if r.ron_legal.count_ones() == 3 && !legal3_is_exhaustive {
+                (sub::O_SANCHAHOU, NONE)
             } else if self.tiles_left() == 0 {
                 (sub::O_EXHAUSTIVE, NONE)
             } else {

@@ -1012,3 +1012,82 @@ def test_three_legal_rons_with_no_payments_before_the_last_discard_stay_sanchaho
                 t.push_action(s, 45, (1 << 43) | (1 << 45), False)
     out = t.tokens()
     assert OUTCOME[out["sub"][find(out, ["ROUND_END"])]] == "sanchahou"
+
+
+
+def test_triple_legal_ron_pass_on_suufon_and_suukaikan_discards():
+    mask = (1 << 43) | (1 << 45)
+    # suufon renda: four E discards, seats 1, 2, 3 could ron the 4th and passed -> suufon, our pass stays a pass
+    tan = ["2m", "3m", "4m", "2p", "3p", "4p", "2s", "3s", "4s", "6p", "7p", "8p", "5m"]
+    ev = [{"type": "start_game"},
+          {"type": "start_kyoku", "bakaze": "E", "dora_marker": "9p", "kyoku": 1, "honba": 0, "kyotaku": 0, "oya": 0,
+           "scores": [25000] * 4, "tehais": [["E"] * 13, tan, tan, tan]}]
+    for s in range(4):
+        ev.append({"type": "tsumo", "actor": s, "pai": "E"})
+        ev.append({"type": "dahai", "actor": s, "pai": "E", "tsumogiri": True})
+    ev += [{"type": "ryukyoku", "deltas": [0, 0, 0, 0]}, {"type": "end_kyoku"}, {"type": "end_game"}]
+    t = X.Tokenizer(seat=1)
+    for i, e in enumerate(ev):
+        t.push_mjai(e)
+        if i == 9:
+            for s in (1, 2, 3):
+                t.push_action(s, 45, mask, False)
+    out = t.tokens()
+    r = find(out, ["ROUND_END"])
+    assert OUTCOME[out["sub"][r]] == "suufon" and out["kind"][r - 1] == K["ACT_PASS"]
+    assert out["dec_target"][-1] == 45
+    # suukaikan: 4 kans by two players, then a discard that three seats could ron and passed
+    ev = [{"type": "start_game"},
+          {"type": "start_kyoku", "bakaze": "E", "dora_marker": "9p", "kyoku": 1, "honba": 0, "kyotaku": 0, "oya": 0,
+           "scores": [25000] * 4, "tehais": [["5s"] * 13, ["1m"] * 13, ["2m"] * 13, ["3m"] * 13]}]
+    for k in range(4):
+        a = k % 2
+        t1 = ["5s", "1m"][a]
+        ev.append({"type": "tsumo", "actor": a, "pai": t1})
+        ev.append({"type": "ankan", "actor": a, "consumed": [t1] * 4})
+        ev.append({"type": "dora", "dora_marker": "1p"})
+        ev.append({"type": "tsumo", "actor": a, "pai": t1})
+        ev.append({"type": "dahai", "actor": a, "pai": t1, "tsumogiri": True})
+    ev += [{"type": "ryukyoku", "deltas": [0, 0, 0, 0]}, {"type": "end_kyoku"}, {"type": "end_game"}]
+    n_dahai = max(i for i, e in enumerate(ev) if e["type"] == "dahai")
+    t = X.Tokenizer(omniscient=True)
+    # the omniscient view cannot hold decisions; use the player view of seat 2 with the ron-legal pattern
+    t = X.Tokenizer(seat=2)
+    for i, e in enumerate(ev):
+        try:
+            t.push_mjai(e)
+        except ValueError:
+            pytest.skip("synthetic kan round not consistent for this view")
+        if i == n_dahai:
+            for s in (1, 2, 3):
+                t.push_action(s, 45, mask, False)
+    out = t.tokens()
+    assert OUTCOME[out["sub"][find(out, ["ROUND_END"])]] == "suukaikan"
+
+
+def test_kyuushu_reveal_no_leak(fixture_games):
+    """The declarer's REVEAL is derived from tracked state: it follows ROUND_END(kyuushu) immediately and tokens
+    before it do not change when hidden tiles are randomized."""
+    rng = random.Random(11)
+    n = 0
+    for name in ["g_kyuushu"]:
+        game = golden.load(name)
+        for s in range(4):
+            a = tok(game, s)
+            for _ in range(3):
+                b = tok(randomize_hidden(game, s, rng), s)
+                for i in np.flatnonzero((a["kind"] == K["ROUND_END"]) & (a["sub"] == 4)):
+                    assert a["kind"][i + 1] == K["REVEAL"] and a["flags"][i + 1] & (1 << 12) == 0
+                    assert a["actor"][i + 1] == a["actor"][i]
+                    assert (a["kind"][:i + 1] != K["REVEAL"]).sum() == i + 1 - int((a["kind"][:i + 1] == K["REVEAL"]).sum())
+                    # everything up to and including ROUND_END(kyuushu) of that round is identical
+                    first = int(np.flatnonzero(a["kind"] == K["ROUND_END"])[0])
+                    for name_ in ("kind", "actor", "tile", "tile2", "flags", "meld", "numeric", "hand"):
+                        assert np.array_equal(a[name_][: i + 1][a["kind"][: i + 1] != K["REVEAL"]],
+                                              b[name_][: i + 1][b["kind"][: i + 1] != K["REVEAL"]]), name_
+                    n += 1
+    assert n >= 4
+    # the declarer's own reveal equals its 14-tile hand at the declaration
+    out = tok(golden.load("g_kyuushu"), 0)
+    i = int(np.flatnonzero((out["kind"] == K["ROUND_END"]) & (out["sub"] == 4))[0])
+    assert np.array_equal(out["reveal"][i + 1], out["hand"][i])

@@ -527,14 +527,16 @@ class Ref:
             legal = self.legal43.get(core, set())
             riichi_decl = E[core - 1][0] == REACH and E[core - 1][1] == E[core][1]
             first4 = [d[1][3] for d in discards[:4]]
-            if len(legal) == 3:
-                sub = O_SANCHAHOU
-            elif riichi_decl and n_acc == 3:
+            all_tenpai = all(self.tenpai_now(i, s) for s in range(4))
+            legal3_exh = self.DR[i] == 70 and (any(deltas) or all_tenpai)
+            if riichi_decl and n_acc == 3:
                 sub = O_SUUCHA
             elif len(discards) == 4 and not any_call and len(set(first4)) == 1 and 27 <= first4[0] <= 30:
                 sub = O_SUUFON
             elif sum(kans) == 4 and sum(1 for x in kans if x) >= 2:
                 sub = O_SUUKAIKAN
+            elif len(legal) == 3 and not legal3_exh:
+                sub = O_SANCHAHOU
             elif self.DR[i] == 70:
                 sub = O_EXH
             else:
