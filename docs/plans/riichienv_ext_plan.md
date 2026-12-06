@@ -1,6 +1,6 @@
 # RiichiEnv extensions — implementation plan
 
-Status: DRAFT v1 (2026-12-06). Owner/coordinator: main session. Coders: Sonnet subagents. Reviewer: TBD (see §7).
+Status: v1.1 (2026-12-06). Coordinator: main Claude session. Coders: Sonnet subagents. Reviewer: Codex (`gpt-6-luna`) launched via herdr in workspace `RoboIchi`.
 
 Goal: make RiichiEnv (Apache-2.0) our self-play + evaluation simulator, adding the capabilities we used
 from libriichi — **reimplemented from the behavioural specs in this document, never copied**.
@@ -30,7 +30,8 @@ Build python modules with `maturin develop --release` using `VIRTUAL_ENV` pointe
 ## 2. Worktrees and branches
 
 Fork (`third_party/RiichiEnv`): `git worktree add ../RiichiEnv-wt/<wp> -b wp/<wp> roboichi/base`
-RoboIchi: `git worktree add ../RoboIchi-wt/<wp> -b wp/<wp>` (from current HEAD).
+RoboIchi: `git worktree add ../RoboIchi-wt/<wp> -b wp/<wp> ext/integration` (integration branch, contains the shard pipeline + `tests/fixtures/shards/shard_01150001.npz`, a 50-game fixture).
+Each agent uses its **own Python venv inside its worktree** (`py -3.13 -m venv .venv-wp`; pip install maturin numpy pytest) so builds don't clobber each other or the main `.venv`.
 Untracked inputs (shards, `bot/preprocess.py`, the fork checkout) are referenced by **absolute path** into the
 main checkout `C:\Users\a\PycharmProjects\RoboIchi\…`, not copied.
 The coordinator merges reviewed WP branches into `roboichi/base` (fork) or a RoboIchi integration branch
@@ -170,8 +171,37 @@ C uses A's seeding API; E uses C (+F optionally); H uses C's poll/step format.
 3. Coordinator triages; coder fixes; repeat until no important findings. Coordinator merges.
 
 ## 7. Open items
-- Reviewer model: requested "codex luna 6.1" — not available in this environment (see chat). 
-- Commit RoboIchi's pending preprocessing changes before creating RoboIchi worktrees (so worktrees contain them).
+- (none)
 
 ## 8. Progress log
 - 2026-12-06: plan v1 written; fork cloned at upstream main `aabb6c8`.
+- 2026-12-06: RoboIchi commit 3a6bd9a on `ext/integration` (pipeline + fixture + plan). Fork branch `roboichi/base` @ aabb6c8.
+  Worktrees: fork `third_party/RiichiEnv-wt/wall` (wp/wall), RoboIchi `../RoboIchi-wt/codec` (wp/codec). Phase 1 coders launched (WP-A, WP-B).
+- 2026-12-06: WP-B done (wp/codec 743e88c, 91154d9): codec + encoder, 10 Rust + 12 Python tests pass; mask oracle 136,113/136,113
+  main rows + 203/203 kan-select rows equal on 200 shard games. Extra RiichiEnv-offered decisions (no shard row) categorized:
+  persist across reach_accepted/dora 702, preempted call 229, preempted by ron 307, ron-capable-not-taken 1. Codex review
+  started (herdr workspace RoboIchi, agent wpb-review).
+- 2026-12-06: libriichi `PlayerState.sp_tables()` binding (aa7656f) for exact SP oracle; sp-approx subagent on wp/spapprox.
+- Tokenizer plan drafted: docs/plans/tokenizer_plan.md (will be WP-T in riichienv_ext after WP-B merges).
+- 2026-12-06: WP-B Codex review: approve with fixes (1 important: no deterministic tests for double ron / chankan / rinshan /
+  4-kan abort; 1 minor: red-five kan tie-break tests). Sent back to WP-B coder. Review file: RoboIchi-wt/codec/.review/WPB_REVIEW.md
+- 2026-12-06: WP-B fixes (6b614a2, e57dcbd: deterministic double ron/chankan/rinshan/suukaikan/kyuushu/riichi-ron encoder
+  tests; red-five kan codec tests). 17 py + 10 Rust tests pass (rerun by coordinator). MERGED wp/codec into ext/integration (b0f8fec).
+- 2026-12-06: Codex reviewing tokenizer spec (agent wpb-review) -> RoboIchi-wt/codec/.review/TOKENIZER_SPEC_REVIEW.md.
+- 2026-12-06: Tokenizer spec review = request changes (4 important: 3-slot consumed can't hold ankan; streaming/decision
+  alignment; privileged-state boundary + derived outcome types; multi-winner/chankan). Folded into tokenizer_plan.md v2
+  (4-slot aka-exact meld, opp-tsumo buffering rule, decision table, one ROUND_END per hora, derived round-end facts,
+  suit-swap + dora successor rules, truncation framing, GAME_END in all views). Codex re-review -> TOKENIZER_SPEC_REVIEW_V2.md.
+- 2026-12-06: WP-A done (fork wp/wall: 4028f01 per-round ChaCha20 seeding + reset(seed) fix [upstreamable], 71e5095 WallLayout,
+  9690b8b start_round + start_from_events(events, RemainingWall)). pytest 672 pass (+26), cargo test/clippy clean. Decisions:
+  default SeedMode::PerRound; seed hash = SHA-256("riichienv-wall-v1"||seed u64 LE||wind,kyoku,honba u32 LE); explicit
+  Fisher-Yates; resume replays events through step() (event mode has placeholder walls); 3p only gets the set_seed fix.
+  Upstream bugs: reset(seed) ignored, legacy hand_index not reset, event-mode rinshan pops from wall end. Codex review: agent
+  wpa-review -> third_party/RiichiEnv-wt/wall/.review/WPA_REVIEW.md.
+- 2026-12-06: Tokenizer v3 (Codex v2 claim "dahai before reach" was wrong; fixture shows reach -> dahai -> reach_accepted;
+  Codex retracted). v3 review: 2 new issues (preempted responses; sanchahou fallback) -> v4: preempted responses get no
+  ACT token/decision in either pipeline; sanchahou = three chosen rons. Final check -> TOKENIZER_SPEC_REVIEW_V4.md.
+- 2026-12-06: WP-A Codex review (agent wpa-review; saved at RoboIchi-wt/codec/.review/WPA_REVIEW.md): request changes —
+  default SeedMode back to Legacy (PerRound opt-in; VecEnv will opt in), atomic start_from_events, score/kyotaku range
+  validation, RNG stream contract docs, tests for multi-kan/haitei/chankan/riichi/double-ron resume. Sent back to WP-A coder.
+- 2026-12-06: sp-approx subagent hit the API rate limit mid-run; resumed after reset.
