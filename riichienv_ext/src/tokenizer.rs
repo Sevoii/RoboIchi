@@ -1779,6 +1779,7 @@ mod tests {
         let tk = run(&ev, Config::player(2)).unwrap();
         let re = tk.toks.iter().find(|t| t.kind == kind::ROUND_END).unwrap();
         assert_eq!((re.sub, re.actor), (sub::O_KYUUSHU, 2)); // seat 0 seen from seat 2 = relative 2
-        assert_eq!(tk.toks[tk.toks.len() - 2].kind, kind::OPP_DRAW);
+        assert_eq!(tk.toks[tk.toks.len() - 3].kind, kind::OPP_DRAW);
+        assert_eq!(tk.toks[tk.toks.len() - 1].kind, kind::REVEAL);
     }
 }
