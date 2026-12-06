@@ -297,7 +297,7 @@ weight can raise that value.
 | `dec_target` | u8 `[D]` | Mortal-46 action (0-45) or, for `dec_kan_select`, the de-red tile type 0-33 |
 | `dec_mask` | u64 `[D]` | the shard legal mask (kan-select: bits 0-33) |
 | `dec_kan_select` | bool `[D]` | |
-| `dec_weight` | f16 `[D]` | forced (one legal action) 0, easy 1, all-last / hint 2 |
+| `dec_weight` | f16 `[D]` | policy weight derived from the decision classes |
 | `aux_opp_tenpai` u8 `[D,3]`, `aux_waits` u8 `[D,3,34]`, `aux_shanten` i8 `[D]`, `aux_outcome` u8 `[D]` | | with `aux=True`: opponents (relative 1,2,3) tenpai flag and wait types, own shanten (hand incl. melds), round-outcome class (0 own tsumo, 1 own ron, 2 deal-in, 3 opp tsumo, 4 opp ron, 5 exhaustive tenpai, 6 exhaustive noten, 7 abortive, 8 nagashi (own), 9 nagashi (other)) |
 | `n_dropped_rounds` | i64 `[1]` | rounds cut off by dropout / cap |
 
