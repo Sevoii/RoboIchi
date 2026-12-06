@@ -1,0 +1,4 @@
+[submodule "third_party/RiichiEnv"]
+	path = third_party/RiichiEnv
+	url = https://github.com/Sevoii/RiichiEnv.git
+	branch = roboichi/base

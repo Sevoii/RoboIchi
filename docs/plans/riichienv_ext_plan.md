@@ -205,3 +205,84 @@ C uses A's seeding API; E uses C (+F optionally); H uses C's poll/step format.
   default SeedMode back to Legacy (PerRound opt-in; VecEnv will opt in), atomic start_from_events, score/kyotaku range
   validation, RNG stream contract docs, tests for multi-kan/haitei/chankan/riichi/double-ron resume. Sent back to WP-A coder.
 - 2026-12-06: sp-approx subagent hit the API rate limit mid-run; resumed after reset.
+- 2026-12-06: Tokenizer spec v4 APPROVED by Codex (TOKENIZER_SPEC_REVIEW_V4.md); spec committed 251729a. WP-T launched:
+  Sonnet coder in RoboIchi worktree ../RoboIchi-wt/tokenizer (branch wp/tokenizer from ext/integration). Live VecEnv
+  equality tests deferred to WP-C.
+- 2026-12-06: sp-approx done (wp/spapprox 9bdf5b4, b5c937a, e3a6ea3; report sp_approx/bench/REPORT.md). 61k states:
+  v1 (exact two-step chain) tenpai MAE 0/0/0.004/0.032 and win MAE 0.019/0.010/0.014/0.018 at shanten 0-3; EV rel err
+  ~0.3; top-1 discard agreement by EV 0.93/0.91/0.85/0.74 (regret 1-3%). Speed 6-56x (3-shanten 7.2 ms -> 278 us).
+  Recommended hybrid: exact oracle for shanten <=1, v1 for >=2. Not merged; not yet Codex-reviewed.
+- 2026-12-06: WP-A fixes (0274b8c Legacy default + RNG pin/docs, a7212c0 atomic start_from_events + strict numbers,
+  d53daa6 deterministic wall scenarios). Coordinator rerun: pytest 678 passed / 2 skipped. Gap: plain-discard double-ron
+  resume window untested (chankan double ron covered). Codex re-review -> WPA_REVIEW_V2.md. For upstream PR, squash
+  4028f01 + 0274b8c.
+- 2026-12-06: WP-A re-review: approve with fixes (only gap: plain-discard double-ron resume test; sent to coder as
+  follow-up). MERGED wp/wall into fork roboichi/base (1305af6). Phase 2 launched: WP-C (RoboIchi-wt/vecenv, wp/vecenv;
+  added: executed/preempted outcome per response decision + sanchahou visibility for the tokenizer, reset_game /
+  start_game_from_round) and WP-D (RiichiEnv-wt/results, wp/results; results records carry tokenizer §3.4 facts).
+- 2026-12-06: WP-A follow-up (a24c278, 1cc1437: plain-discard double-ron resume test; scenario tests 7/7 rerun by coordinator) merged into roboichi/base (e2ccb02). WP-A closed.
+- 2026-12-06: WP-C done (wp/vecenv 3d3e03b, 895c125, fcb4a7d). Coordinator rerun: 27 py tests pass. Random policy
+  benchmark 41 games/s (1 thread) -> 274 games/s (16 threads), 292k decisions/s. Decisions: done slot reported for one
+  poll then reset next poll; resolutions keyed by (game, seat) with EXECUTED/PREEMPTED/ABORTED; triple ron aborted
+  by default; seed_mode forced PerRound. Optional fork speedup: skip per-seat mjai log copies. Codex review -> WPC_REVIEW.md.
+- 2026-12-06: WP-C Codex review: request changes (Important: poll returns game_seed -> wall reconstructable from perspective path; move to privileged API). Plus kan-vs-call simultaneous response test and a hidden-tile no-leak test. Sent back to WP-C coder.
+- 2026-12-06: WP-D done (fork wp/results 1c7e23b, 4518741, 4372729, dd0f25b, b51e29c). Coordinator rerun: pytest 947
+  passed / 2 skipped. round_results() (RoundResult/WinRecord/DrawRecord with draw reason + actors, tenpai reveals,
+  nagashi seats, pot_award), strict_mjai (non-standard fields: ryukyoku.reason, hora.tsumo, ankan.pai), oracle_snapshot.
+  Open: oracle_snapshot(seat) is an absolute echo; event mode records no results; 3p unsupported; pao untested;
+  sanchaho_is_draw defaults false in plain GameRule (VecEnv uses tenhou rule). Codex review -> WPD_REVIEW.md.
+- 2026-12-06: WP-C fix 4161099 (game_seed only via privileged_game_seeds(); daiminkan-vs-chi window test; hidden-tile no-leak test). Coordinator rerun 30 py tests pass; verified no seed in poll path. MERGED wp/vecenv into ext/integration (c047075). Phase 3 unblocked for WP-E (arena) and WP-H (Mortal adapter).
+- 2026-12-06: Phase 3 launched: WP-E arena (RoboIchi-wt/arena, wp/arena) and WP-H Mortal adapter (RoboIchi-wt/mortal, wp/mortal; AGPL, roboichi/agents/, outside the Apache crate). WP-F/WP-G (fork) wait for WP-D merge.
+- 2026-12-06: WP-D Codex review: approve with fixes (minor: deterministic pao and pot-award tests; sent as follow-up). MERGED wp/results into roboichi/base (23303f7). WP-F stable wall launched (RiichiEnv-wt/stablewall, wp/stablewall). WP-G held (low priority; candidate extra: skip per-seat mjai log copies for VecEnv speed).
+- 2026-12-06: WP-D follow-up (260c3ad pao scenarios both rules, 266cc74 pot award incl. tie-break = lowest seat) merged into roboichi/base. WP-D closed.
+- 2026-12-06: WP-T done (wp/tokenizer 383057f, 3f17604, 6a85bad). Rust == Python reference on 250 fixture views;
+  13.3M shard decisions map exactly once; 4.1 Mtok/s per core (aux off). Ryukyoku classification: 0 unclassified over
+  ~200k games (exhaustive 308,351, kyuushu 20,722, suufon 1,315, nagashi 353, suucha 190, sanchahou 59, suukaikan 32).
+  Data-driven deviations: sanchahou rows labelled pass in shards -> rewritten to ACT_AGARI/43; suucha has no
+  reach_accepted row; call on a riichi discard puts the post-call discard decision at RIICHI_ACCEPTED; ACT tokens
+  emitted at decision time; no REVEAL for kyuushu declarer. The 2 mask-oracle failures were the coder's venv using PyPI
+  riichienv 0.4.7 — pass with the fork build (0.4.11). Integration TODO: document/pin the fork riichienv wheel for
+  riichienv_ext tests. Codex review -> WPT_REVIEW.md.
+- 2026-12-06: WP-T Codex review: approve with fixes (live VecEnv adapter with resolution buffering + live==shard parity tests). Sent to WP-T coder incl. merging ext/integration and using the fork riichienv wheel. Pending user decision: sanchahou relabel, kyuushu-declarer REVEAL.
+- 2026-12-06: WP-E done (wp/arena ee188e4, ee369db, 04d3c2d; package roboichi.arena). Coordinator rerun: 8 tests pass.
+  2000-seed 1v3 random vs weak: random +22.0 pts/game [20.6, 23.4], 27 games/s (Python agent loop bound; raw VecEnv
+  274). Seat tie-break dominates rank when scores tie (cancelled by rotation). Codex review -> WPE_REVIEW.md.
+- 2026-12-06: WP-F done (fork wp/stablewall 405995d, a030812, edb864b). Per-seat queues (tile d -> seat (oya+d%4)%4);
+  overflow takes the back of the fullest queue; kans retire the tail owners' last tiles so no-call games equal the plain
+  engine. Draws off nominal: 2.3% (stable) vs 78-81% (plain); overflow touches the last 1-3 draws in ~80% of rounds.
+  Coordinator answers: late-draw leak accepted; 3p should reject stable_wall (follow-up); prefix-consistency check gap
+  noted. Codex review queued after WP-E.
+- 2026-12-06: WP-E Codex review: approve (minor: Python batching overhead). MERGED wp/arena into ext/integration (62a6a85). Codex reviewing WP-F -> WPF_REVIEW.md.
+- 2026-12-06: User decisions: keep sanchahou relabel; add REVEAL for kyuushu declarer (sent to WP-T coder with the
+  adapter work). Rate limit hit mid-run for WP-T and WP-H; both resumed after reset. WP-F Codex review: request changes
+  (stable_wall must reject sanma; resume must validate exact queue order) -> sent to WP-F coder. Codex coder (gpt-6.2-sol)
+  blocked on a folder-trust prompt for fork worktrees; not approved on the user's behalf.
+- 2026-12-06: WP-T adapter done (f402408 LiveTokenizer + live tests, fd2af92 kyuushu REVEAL, 024dfc1 merge
+  ext/integration, fb651ed). Live == batch tokenization array-for-array on 48 games (~48k executed + 100 preempted
+  decisions, 220 kan-select) plus constructed preemption/double-ron/kan-vs-chi/sanchahou cases. 78 py tests pass with the
+  fork riichienv wheel. Follow-up sent: sanchahou vs last-discard exhaustive draw disambiguation via deltas.
+- 2026-12-06: WP-F fixes (e2034e1 reject stable_wall for 3p at env construction; 88c82a4 exact canonical queue validation on resume). Branch also has 667e190, a manual-looking 'git pull' of upstream smly/RiichiEnv main (authored as the user, 2026-12-05 23:19); kept — merging wp/stablewall will bring roboichi/base to current upstream. pytest 1114 passed. Codex re-review -> WPF_REVIEW_V2.md.
+- 2026-12-06: WP-F re-review: APPROVE (both findings resolved; no stable-wall regression from upstream merge 667e190). Merge into roboichi/base held until the user confirms the upstream pull.
+- 2026-12-06: WP-T follow-up 60aadeb (last-discard triple pass = exhaustive). Coordinator rerun: 81 py tests pass.
+  Codex re-review -> WPT_REVIEW_V2.md.
+- 2026-12-06: WP-H done (wp/mortal a8eceb1 libriichi encode_obs_batch, fecabe3, e31a737, f7e8d77, 31524cf). Mask
+  agreement libriichi vs engine: 0 disagreements over 36,271 decisions; replay vs libriichi mjai.Bot 1,042/1,042.
+  Mortal 1st in 200/200 arena games vs random. Throughput 1.7k decisions/s (2.7 games/s, 4 Mortal seats, 256 slots);
+  batched v4 encode 0.27 ms/dec (5.5x). rule_based_agari_guard not replicated. Reviewed by a separate Codex agent
+  (mortal-review) so the clean-room reviewer never reads libriichi -> WPH_REVIEW.md.
+- 2026-12-06: WP-T re-review: request changes. Adapter approved. Classification precedence fix sent (suufon/suukaikan
+  before three-legal-rons inference). Kyuushu REVEAL kept per user decision (Tenhou shows the declarer's hand), with an
+  added ordering/no-leak test.
+- 2026-12-06: WP-H review (mortal-review): request changes — chained-kakan chankan boundary (High), kokushi ankan rob
+  unsupported, missing rule_based_agari_guard, fallback hides divergence (add strict mode), test gaps. Sent to WP-H coder.
+- 2026-12-06: User approved the upstream pull. MERGED wp/stablewall into roboichi/base (080384b), bringing base to current upstream smly/RiichiEnv main. Full rebuild + test run on the merged base in progress.
+- 2026-12-06: Merged roboichi/base verified: 1128 py + 349 cargo tests pass. WP-T e5688eb (precedence fix + kyuushu reveal no-leak test) approved by Codex (WPT_REVIEW_V3.md); rerun 83 py pass. MERGED wp/tokenizer into ext/integration.
+- 2026-12-06: WP-H round 2 (a2ee420, 6c5c057) re-review: request changes — strict mode bypassed by singleton
+  shortcut and mixed non-finite Q; guard tie-break differs from native (last max); arena should call an agent rule
+  check; tests don't force ron/pass or compare kan tiles. Also: upstream base 080384b defaults
+  chankan_precedes_pending_kan_dora=true (Tenhou), changing live event order -> riichienv_ext/tokenizer/arena retest
+  against 080384b in progress; WP-H to rebuild against it. Sent round 3 to WP-H coder.
+- 2026-12-06: ext/integration (93a1498) retested against fork base 080384b (fresh fork wheel + riichienv_ext rebuild): 91 py (riichienv_ext + arena) + 32 cargo pass. Event-order change did not break VecEnv/tokenizer/arena.
+- 2026-12-06: Fork published per user: remote `sevoii` = https://github.com/Sevoii/RiichiEnv; pushed roboichi/base
+  (080384b) as branch `roboichi/base` (Sevoii main untouched; it has upstream PR #284 not yet in our base).
+  third_party/RiichiEnv added to RoboIchi as a submodule tracking that branch.
