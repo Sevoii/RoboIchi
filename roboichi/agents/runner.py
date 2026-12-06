@@ -12,7 +12,7 @@ def play(env, agent, controlled=None, seed: int = 0, on_poll=None):
 
     `agent.act(poll)` answers the decision rows it controls (others are -1 in its output); the remaining rows
     are answered uniformly at random (`env.random_actions`).  `controlled` (bool [n_games, 4]) is forwarded to
-    `agent.controlled` when given.  Returns a dict with per-finished-game results (in finish order) and
+    `agent.controlled` when given.  Returns a dict with per-finished-game results (sorted by game_id) and
     counters.  `on_poll(poll, actions)` is called before every step (decision logging).
     """
     if controlled is not None:
@@ -40,6 +40,8 @@ def play(env, agent, controlled=None, seed: int = 0, on_poll=None):
         res["polls"] += 1
         res["decisions"] += int(p["n_decisions"])
     res["seconds"] = time.perf_counter() - t0
-    res["ranks"] = np.array(res["ranks"]).reshape(-1, 4)
-    res["scores"] = np.array(res["scores"]).reshape(-1, 4)
+    order = np.argsort(res["game_id"], kind="stable")  # results sorted by game_id (= index in the seed schedule)
+    res["game_id"] = np.array(res["game_id"], np.int64)[order]
+    res["ranks"] = np.array(res["ranks"]).reshape(-1, 4)[order]
+    res["scores"] = np.array(res["scores"]).reshape(-1, 4)[order]
     return res
