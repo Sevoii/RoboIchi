@@ -52,8 +52,7 @@ a new game rebuilds the states).
    `log_examples` disagreements (with `brief_info`) are in `agent.stats`. The played action is asserted to be in the
    **engine** mask; the Q values are computed with libriichi's mask.
 
-Not replicated: Mortal's `enable_rule_based_agari_guard` (needs `PlayerState.rule_based_agari`, not exposed to
-python). `enable_quick_eval` is replicated by `skip_forced` (and also skips single-option kan selects).
+`enable_quick_eval` is replicated by `skip_forced` (and also skips single-option kan selects).
 
 ### libriichi change
 
@@ -88,3 +87,26 @@ python -m roboichi.arena --challenger roboichi.agents.mortal_agent:mortal --base
 ```
 (the arena imports run in-process; the `--slots` value is also the max batch the model sees). The agent still
 accepts a raw `poll()` dict (all seats, optional `controlled` mask) for use outside the arena.
+
+### Review fixes (WP-H round 2)
+
+* **Chained kakan / chankan.** A response window after a kakan can arrive as `... kakan, dora` (a kan's pending
+  indicator is revealed by the engine before the chankan check). Native Mortal answers chankan *before* the
+  indicator and `PlayerState.update(dora)` erases the ron candidate, so `_feed` holds back trailing `dora` events
+  of a slice that ends in a kakan and applies them first thing when the stream is fed again (raw-poll and arena
+  mode share this path; the held events live in `agent._pending`).
+* **Kokushi robbing an ankan** (`allows_ron_on_ankan_for_kokushi_musou`, Mjsoul preset) is unsupported: libriichi
+  never offers that ron. `MortalAgent.check_rule(rule)` / `mortal_agent.check_rule` raises `ValueError` for such
+  rules (dict, `GameRule`, or `"mjsoul"`), and strict mode raises `MortalParityError` when the window appears.
+  Call `check_rule` with the rule you give to `VecEnv`/the arena.
+* **Agari guard.** `agari_guard=True` (default, stock behaviour) uses the new `PlayerState.rule_based_agari()`
+  python method: if the chosen action is 43 and the guard vetoes it, take the best other Q action (like native).
+  `roboichi.agents.mortal_agent:mortal_unguarded` / `agari_guard=False` disable it.
+* **Strict mode.** `strict=True` raises `MortalParityError` on any mask disagreement, libriichi "cannot act",
+  disjoint masks or non-finite Q instead of substituting an action. The factories `mortal`, `mortal_fp16`,
+  `mortal_unguarded` are strict and print the substitution counters (`mask_disagree`, `lib_cannot_act`,
+  `no_intersection`, `nonfinite_q`, `agari_vetoed`) to stderr at exit; `bench_mortal` prints them per run.
+  Forced decisions skipped by `skip_forced` are not mask-checked (only `can_act` is).
+* Tests: `tests/mortal/test_mortal_parity.py` (scripted chained kakan with a real chankan choice compared to
+  native `PlayerState`, agari-guard veto/allowed, strict, scalar-vs-batch encoder elementwise incl. multi-option
+  kan-select, native `riichi.mjai.Bot` replay parity, arena with fewer slots than jobs).

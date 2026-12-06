@@ -73,6 +73,24 @@ def _load_model_module(path: Path):
     return mod
 
 
+class MortalParityError(RuntimeError):
+    """strict mode: libriichi and the engine disagree (or inference is unusable)."""
+
+
+def check_rule(rule) -> None:
+    """Reject rule configurations the adapter cannot play faithfully.  `rule` is anything accepted by
+    ``VecEnv(rule=...)`` (dict / ``riichienv.GameRule`` / preset name)."""
+    if isinstance(rule, str):
+        bad = rule.lower() == "mjsoul"  # the Mjsoul preset enables kokushi-on-ankan
+    elif isinstance(rule, dict):
+        bad = bool(rule.get("allows_ron_on_ankan_for_kokushi_musou", False))
+    else:
+        bad = bool(getattr(rule, "allows_ron_on_ankan_for_kokushi_musou", False))
+    if bad:
+        raise ValueError("MortalAgent does not support allows_ron_on_ankan_for_kokushi_musou (Mjsoul preset): "
+                         "libriichi never offers a ron on an ankan, so the engine's win window cannot be played")
+
+
 class MortalAgent(_Base):
     """Batched Mortal opponent / baseline.
 
@@ -92,6 +110,12 @@ class MortalAgent(_Base):
     amp : ``None`` / ``"fp16"`` / ``"bf16"`` autocast on cuda.  Default ``None`` (fp32; exact reference).
     skip_forced : do not encode / evaluate decisions with a single legal action (Mortal's own "quick eval").
         Disables the mask-agreement check for those rows; tests turn it off.
+    strict : raise ``MortalParityError`` instead of substituting a fallback action on any libriichi/engine mask
+        disagreement, libriichi "cannot act", disjoint masks or non-finite Q values.  The ``mortal`` /
+        ``mortal_fp16`` factories (arena / evaluation) turn it on.
+    agari_guard : Mortal's ``enable_rule_based_agari_guard`` (stock behaviour, default on): if the chosen action is
+        43 (win) and libriichi's ``PlayerState.rule_based_agari()`` vetoes it (all-last, last place, the win
+        cannot leave last place), take the best other Q action, exactly like native Mortal.
     use_batch_encoder : use ``riichi.state.encode_obs_batch`` (parallel, GIL-free; added to our libriichi copy
         in this worktree) when available.
     controlled : optional ``bool[n_games, 4]`` (or callable ``batch -> that``) selecting the (game, seat)
@@ -105,7 +129,7 @@ class MortalAgent(_Base):
     def __init__(self, weights_dir=None, device=None, version: int = 4, batch_size: int = 256, greedy: bool = True,
                  temperature: Optional[float] = None, *, seed: int = 0, amp: Optional[str] = None,
                  skip_forced: bool = True, controlled=None, log_examples: int = 20,
-                 use_batch_encoder: bool = True):
+                 use_batch_encoder: bool = True, strict: bool = False, agari_guard: bool = True):
         self.weights_dir = Path(weights_dir) if weights_dir is not None else DEFAULT_WEIGHTS_DIR
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.version = version
@@ -117,6 +141,9 @@ class MortalAgent(_Base):
         self.controlled = controlled
         self.log_examples = log_examples
         self.use_batch_encoder = use_batch_encoder
+        self.strict = strict
+        self.agari_guard = agari_guard
+        self._pending: dict = {}  # (game, seat) -> [json] dora events held back after a kakan (see _feed)
         self._rng = np.random.default_rng(seed)
         self._load()
         self._states: dict = {}  # (game, seat) -> riichi.state.PlayerState
@@ -142,10 +169,14 @@ class MortalAgent(_Base):
         self.brain.to(self.device)
         self.dqn.to(self.device)
 
+    @staticmethod
+    def check_rule(rule) -> None:
+        check_rule(rule)
+
     def reset_stats(self):
         self.stats = {
             "decisions": 0, "forced_skipped": 0, "encoded": 0, "kan_select": 0,
-            "mask_agree": 0, "mask_disagree": 0, "lib_cannot_act": 0, "no_intersection": 0,
+            "mask_agree": 0, "mask_disagree": 0, "lib_cannot_act": 0, "no_intersection": 0, "nonfinite_q": 0, "agari_vetoed": 0,
             "lib_actable_not_asked": 0, "checked_streams": 0, "events_fed": 0, "new_games": 0,
             "t_update": 0.0, "t_encode": 0.0, "t_model": 0.0, "t_total": 0.0, "forward_batches": 0,
             "examples": [], "unasked_examples": [],
@@ -178,6 +209,7 @@ class MortalAgent(_Base):
             if newg:
                 self.stats["new_games"] += 1
                 self._states[(g, s)] = PS(s)
+                self._pending.pop((g, s), None)
             if True:
                 r0, r1 = evo_l[k], evo_l[k + 1]
                 if r0 == r1:
@@ -186,9 +218,24 @@ class MortalAgent(_Base):
                 if st is None:
                     raise RuntimeError(f"events for game {g} seat {s} without start_game (controlled set changed "
                                        "mid-game?)")
+                pend = self._pending.pop((g, s), None)
+                if pend:  # dora deferred from the previous call, applied before anything newer
+                    for js in pend:
+                        st.update(js)
+                # A slice that ends in `kakan, dora...` is a chankan response window.  Native Mortal answers it
+                # before the pending indicator is revealed (and `update(dora)` would erase the ron candidate), so
+                # hold the trailing dora back until this stream is fed again.
+                r_stop = r1
+                while r_stop > r0 and et[r_stop - 1] == T_DORA:
+                    r_stop -= 1
+                if r_stop < r1 and r_stop > r0 and et[r_stop - 1] == T_KAKAN:
+                    self._pending[(g, s)] = [f'{{"type":"dora","dora_marker":{_TQ[ep[r]]}}}'
+                                             for r in range(r_stop, r1)]
+                else:
+                    r_stop = r1
                 ki = kyo_l[k]
                 oi = oco_l[k]
-                for r in range(r0, r1):
+                for r in range(r0, r_stop):
                     t = et[r]
                     if t == T_TSUMO:
                         js = f'{{"type":"tsumo","actor":{ea[r]},"pai":{_TQ[ep[r]]}}}'
@@ -302,6 +349,11 @@ class MortalAgent(_Base):
                 # libriichi believes there is nothing to do: cannot encode (it would panic)
                 self.stats["lib_cannot_act"] += 1
                 self._count_mismatch("lib_cannot_act", g, s, ksel[i], m_ours, 0, cans)
+                if self.strict:
+                    raise MortalParityError(
+                        "libriichi cannot act but the engine asked (game %d seat %d, ours=%s). If the rule has "
+                        "allows_ron_on_ankan_for_kokushi_musou (Mjsoul preset) this is the unsupported "
+                        "kokushi-on-ankan window; see check_rule(). %s" % (g, s, _bits(m_ours), self.stats["examples"][-1:]))
                 out[i] = self._fallback(m_ours)
                 continue
             rows.append(i)
@@ -321,6 +373,8 @@ class MortalAgent(_Base):
                     cans = sts[j].last_cans
                     kind = ("kan_select" if ksel[i] else "own_turn" if cans.can_discard else "response")
                     self._count_mismatch(kind, gi[i], se[i], ksel[i], masks[i], m_lib, cans)
+                    if self.strict:
+                        raise MortalParityError("mask disagreement: %s" % self.stats["examples"][-1:])
         self.stats["t_encode"] += t_gather + time.perf_counter() - t0
 
         if rows:
@@ -333,16 +387,19 @@ class MortalAgent(_Base):
                     allowed[b] = True
                 qi = np.where(allowed, q[j], -np.inf)
                 if not np.isfinite(qi).any():
-                    self.stats["no_intersection"] += 1
+                    m_lib = _mask_to_u64(mask_arr[j])
+                    if m_lib & m_ours == 0:
+                        self.stats["no_intersection"] += 1
+                        what = "disjoint legal masks"
+                    else:
+                        self.stats["nonfinite_q"] += 1
+                        what = "non-finite Q values"
+                    if self.strict:
+                        raise MortalParityError(f"{what} (game {gi[i]} seat {se[i]} ours={_bits(m_ours)} "
+                                                f"lib={_bits(m_lib)})")
                     out[i] = self._fallback(m_ours)
-                elif self.greedy:
-                    out[i] = int(np.argmax(qi))
                 else:
-                    z = qi / self.temperature
-                    z = z - z.max()
-                    p = np.exp(z)
-                    p /= p.sum()
-                    out[i] = int(self._rng.choice(ACTION_SPACE, p=p))
+                    out[i] = self._choose(qi, sts[j], bool(ksel[i]))
                 assert masks[i] >> int(out[i]) & 1, "Mortal produced an action outside the engine mask"
             self.stats["t_model"] += time.perf_counter() - t0
         sel = np.ones(n, bool) if ctrl is None else np.array([bool(ctrl[gi[i], se[i]]) for i in range(n)])
@@ -351,6 +408,24 @@ class MortalAgent(_Base):
         return out
 
     # ------------------------------------------------------------------------------------------- helpers
+    def _choose(self, qi: np.ndarray, st, kan_select: bool) -> int:
+        """Greedy / sampled action from masked Q values `qi` (-inf = illegal), with Mortal's agari guard."""
+        if self.greedy:
+            a = int(np.argmax(qi))
+        else:
+            z = qi / self.temperature
+            z = z - z.max()
+            p = np.exp(z)
+            p /= p.sum()
+            a = int(self._rng.choice(ACTION_SPACE, p=p))
+        if a == 43 and self.agari_guard and not kan_select and not st.rule_based_agari():
+            # native: q[43] = f32::MIN, then argmax over everything (illegal actions are -inf)
+            self.stats["agari_vetoed"] += 1
+            q2 = qi.copy()
+            q2[43] = np.finfo(np.float32).min
+            a = int(np.argmax(q2))
+        return a
+
     @staticmethod
     def _fallback(m: int) -> int:
         for pref in (43, 45):
@@ -360,9 +435,13 @@ class MortalAgent(_Base):
 
     def _example(self, g, s, ksel, m_ours, cans, m_lib=0):
         st = self._states.get((g, s))
+        try:  # brief_info can panic inside libriichi on some states (debug helper only)
+            info = st.brief_info().replace(chr(10), " | ")[:300] if st is not None else ""
+        except BaseException:  # noqa: BLE001 - pyo3 PanicException
+            info = "<brief_info failed>"
         return {"game": g, "seat": s, "kan_select": ksel, "ours": _bits(m_ours), "lib": _bits(m_lib),
                 "cans": {k: getattr(cans, k) for k in dir(cans) if k.startswith("can_") and getattr(cans, k) is True},
-                "info": st.brief_info().replace("\n", " | ")[:300] if st is not None else ""}
+                "info": info}
 
     def _count_mismatch(self, kind, g, s, ksel, m_ours, m_lib, cans):
         d = self.stats["disagree_by_kind"]
@@ -402,11 +481,36 @@ class MortalAgent(_Base):
     __call__ = act
 
 
+def _report_at_exit(agent: MortalAgent) -> None:
+    import atexit
+    import sys
+
+    def rep():
+        st = agent.stats
+        if st["decisions"]:
+            print("[mortal_agent] decisions=%d encoded=%d forced_skipped=%d | substitutions: mask_disagree=%d "
+                  "lib_cannot_act=%d no_intersection=%d nonfinite_q=%d | agari_vetoed=%d"
+                  % (st["decisions"], st["encoded"], st["forced_skipped"], st["mask_disagree"], st["lib_cannot_act"],
+                     st["no_intersection"], st["nonfinite_q"], st["agari_vetoed"]), file=sys.stderr)
+    atexit.register(rep)
+
+
 def mortal(**kw) -> MortalAgent:
-    """Factory for ``python -m roboichi.arena ... --baseline roboichi.agents.mortal_agent:mortal`` (fp32 greedy,
-    shipped v4 weights, forced decisions skipped)."""
-    return MortalAgent(**kw)
+    """Factory for ``python -m roboichi.arena ... --baseline roboichi.agents.mortal_agent:mortal``: stock Mortal
+    (fp32 greedy, shipped v4 weights, agari guard on, forced decisions skipped) in strict mode: any libriichi /
+    engine disagreement raises instead of being papered over.  Substitution counters are printed at exit."""
+    kw.setdefault("strict", True)
+    ag = MortalAgent(**kw)
+    _report_at_exit(ag)
+    return ag
 
 
-def mortal_fp16() -> MortalAgent:
-    return MortalAgent(amp="fp16")
+def mortal_fp16(**kw) -> MortalAgent:
+    kw.setdefault("amp", "fp16")
+    return mortal(**kw)
+
+
+def mortal_unguarded(**kw) -> MortalAgent:
+    """Like ``mortal`` without Mortal's rule-based agari guard."""
+    kw.setdefault("agari_guard", False)
+    return mortal(**kw)

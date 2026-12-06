@@ -18,7 +18,8 @@ from roboichi.agents.runner import play
 
 
 def run(slots, games, batch_size, amp, batch_encoder, skip_forced=True, seed0=10_000):
-    ag = MortalAgent(batch_size=batch_size, amp=amp, use_batch_encoder=batch_encoder, skip_forced=skip_forced)
+    ag = MortalAgent(batch_size=batch_size, amp=amp, use_batch_encoder=batch_encoder, skip_forced=skip_forced,
+                     strict=True)
     env = X.VecEnv(slots, list(range(seed0, seed0 + games)))
     # warm up cuDNN / allocator on one tiny game
     play(X.VecEnv(1, [1]), MortalAgent(batch_size=batch_size, amp=amp, use_batch_encoder=batch_encoder))
@@ -33,7 +34,8 @@ def run(slots, games, batch_size, amp, batch_encoder, skip_forced=True, seed0=10
                dec_s=nd / wall, games_s=games / wall,
                t_update=s["t_update"], t_encode=s["t_encode"], t_model=s["t_model"],
                t_env=wall - s["t_total"], enc_ms=1e3 * s["t_encode"] / ne, model_ms=1e3 * s["t_model"] / ne,
-               avg_batch=ne / max(s["forward_batches"], 1), disagree=s["mask_disagree"])
+               avg_batch=ne / max(s["forward_batches"], 1), disagree=s["mask_disagree"],
+               subst={k: s[k] for k in ("mask_disagree", "lib_cannot_act", "no_intersection", "nonfinite_q", "agari_vetoed")})
     return row
 
 
@@ -81,6 +83,7 @@ def main():
         print(f"{r['slots']} {r['games']} {r['enc']} {r['amp']} {r['decisions']} {r['wall']:.1f} {r['dec_s']:.0f} "
               f"{r['games_s']:.2f} {r['enc_ms']:.3f} {r['model_ms']:.3f} {r['avg_batch']:.0f} "
               f"{r['t_update']:.1f} {r['t_encode']:.1f} {r['t_model']:.1f} {r['t_env']:.1f}", flush=True)
+        print("  substitution counters:", r["subst"], flush=True)
 
 
 if __name__ == "__main__":
