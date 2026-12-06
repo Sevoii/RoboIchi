@@ -76,3 +76,9 @@ Out of scope: arena wrapper for the model, Mortal-hard labels, Q targets, RL.
 
 ## Progress
 - 2026-12-06: plan v1 drafted (waiting for wp/dataset review + merge).
+- 2026-12-06: M1-M7 done (Sonnet). Params: proxy 9.3M total/5.5M active, base 76M/43M. 3060: proxy ~75k tok/s
+  (4 GB), base ~21k tok/s at ~16k tok/batch without checkpointing; base epoch ~54 h, proxy ~15 h. Proxy smoke (59M
+  tok): val acc 0.565 -> 0.649. SDPA enable_gqa slow path avoided by manual KV expansion. Codex review: 6 findings
+  (resume RNG, window-normalised accumulation, next-token sources, kan-select metric, LR on skips, NaN val) fixed;
+  re-review: index identity on resume, max_minutes on skips + 3 low fixed. 25 tests pass. Merged to master.
+  Open: run-size choice (base sub-epoch vs mid-size), LR/aux-weight sweeps on proxy, torch.compile untested.
