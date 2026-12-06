@@ -42,3 +42,6 @@ research_notes/
 db/*.db
 __pycache__/
 docs/reviews
+
+# Training run outputs
+runs/

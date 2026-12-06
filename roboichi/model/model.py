@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Embedding + backbone + heads."""
+
+import torch
+from torch import nn
+
+from roboichi.data.pretrain import expand_dec_mask
+
+from .backbone import Backbone
+from .config import ModelConfig
+from .embed import TokenEmbedding
+from .heads import Heads
+
+NEG = float("-inf")
+
+
+def action_mask(batch, n_actions=46, n_tiles=34):
+    """bool [N, n_actions] legal mask for the 46-way head, bool [N, n_tiles] for kan-select rows."""
+    bits = expand_dec_mask(batch["dec_mask"])
+    return bits[:, :n_actions], bits[:, :n_tiles]
+
+
+class MahjongModel(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.embed = TokenEmbedding(cfg)
+        self.backbone = Backbone(cfg)
+        self.heads = Heads(cfg)
+        self.apply(self._init)
+        for blk in (*self.backbone.prelude, *self.backbone.core, *self.backbone.coda):
+            nn.init.normal_(blk.attn.o.weight, std=0.02 / (2 * self._depth()) ** 0.5)
+
+    def _depth(self):
+        c = self.cfg
+        return c.n_prelude + c.n_core * c.n_loops + c.n_coda
+
+    @staticmethod
+    def _init(m):
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+    def forward(self, batch, forced_experts=None, with_q=False, next_token=True):
+        """Returns dict: policy / kan_select (masked logits) / aux decision logits / next-token logits /
+        experts (ids [n_core, B, L]) / lb, z, usage."""
+        valid = batch["attention_mask"]
+        h, experts, aux = self.backbone(self.embed(batch), valid, forced_experts)
+        dec = h[batch["dec_batch"], batch["dec_pos"]]
+        out = self.heads.decision(dec, with_q=with_q)
+        legal, legal_tiles = action_mask(batch, self.cfg.n_actions, self.cfg.n_tiles)
+        out["policy"] = out["policy"].float().masked_fill(~legal, NEG)
+        out["kan_select"] = out["kan_select"].float().masked_fill(~legal_tiles, NEG)
+        if next_token:
+            out["next"] = self.heads.next_token(h)
+        out.update(experts=experts, **aux)
+        return out
+
+    def count_params(self):
+        """(total, active per token): active = everything except the routed experts that a token skips."""
+        c = self.cfg
+        total = sum(p.numel() for p in self.parameters())
+        per_expert = sum(p.numel() for p in self.backbone.core[0].ffn.experts[0].parameters())
+        inactive = c.n_core * (c.n_experts - 1) * per_expert
+        return total, total - inactive
