@@ -44,10 +44,17 @@ class PretrainDataset(IterableDataset):
     permutation). Evaluation has a fixed order and a fixed random seat per
     game. Capture distributed rank in the parent before workers are spawned.
     Call set_epoch before starting a new loader iterator.
+
+    The stream is deterministic per (seed, epoch) for a fixed num_workers and
+    world_size; changing either reassigns shards. ``max_len`` truncation drops
+    whole earliest rounds but always keeps the last round, so a sequence may
+    slightly exceed ``max_len`` (never observed in the corpus: max 2140 tokens).
+    ``shuffle_buffer=0`` (default) fully permutes each shard's games; shards are
+    contiguous time slices, so a small buffer would correlate batches.
     """
 
     def __init__(self, index_path, split, views=("player",), seat="random", suit_perm="random",
-                 history_dropout=0.15, max_len=2048, aux=True, shuffle_buffer=1024,
+                 history_dropout=0.15, max_len=2048, aux=True, shuffle_buffer=0,
                  seed=0, epoch=0, extra_weights_fn=None):
         super().__init__()
         views = (views,) if isinstance(views, str) else tuple(views)
@@ -200,20 +207,28 @@ class _BucketedBatches(IterableDataset):
 
     def __iter__(self):
         source = iter(self.dataset)
+        worker = get_worker_info()
+        ds = self.dataset
+        rng = np.random.default_rng([ds.seed, ds.epoch if ds.train else 0, ds.rank,
+                                     worker.id if worker else 0, 2])
         while window := list(islice(source, self.window)):
+            batches = []
             order = sorted((_batch_lengths(sample, self.multiple), i) for i, sample in enumerate(window))
             batch = []
             primary = critic = 0
             for (length, omni_length), i in order:
                 needed = (max(primary, length) + max(critic, omni_length)) * (len(batch) + 1)
                 if batch and needed > self.budget:
-                    yield batch
+                    batches.append(batch)
                     batch = []
                     primary = critic = 0
                 batch.append(window[i])
                 primary, critic = max(primary, length), max(critic, omni_length)
             if batch:
-                yield batch
+                batches.append(batch)
+            if ds.train:  # length-sorted within the window; do not yield them length-monotone
+                rng.shuffle(batches)
+            yield from batches
 
 
 def make_loader(dataset, tokens_per_batch=32768, num_workers=0, pad_to_multiple=64,

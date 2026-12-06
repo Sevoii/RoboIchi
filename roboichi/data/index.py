@@ -10,7 +10,7 @@ from time import perf_counter
 
 import numpy as np
 
-DATA_ROOT = Path("C:/Users/a/PycharmProjects/RoboIchi/data")
+DATA_ROOT = Path(__file__).resolve().parents[2] / "data"  # <repo>/data; pass explicit paths elsewhere
 SPLITS = {"train": 0, "val": 1, "test": 2}
 DTYPES = {
     "shard": np.uint16, "local": np.uint32, "db_id": np.uint32,
