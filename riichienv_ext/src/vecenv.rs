@@ -602,7 +602,7 @@ impl VecEnv {
         let cfg = self.cfg.clone();
         self.slots[i].start(&cfg, seed, -1);
         self.polled = false;
-        self.slots[i].error.clone().map_or(Ok(()), |e| verr(e))
+        self.slots[i].error.clone().map_or(Ok(()), verr)
     }
 
     /// Start slot `i` in the middle of a game: round `round_wind`/`oya`/`honba` dealt from `layout`, with the
@@ -629,7 +629,7 @@ impl VecEnv {
         s.state = next;
         s.begin(&cfg, seed, -1);
         self.polled = false;
-        self.slots[i].error.clone().map_or(Ok(()), |e| verr(e))
+        self.slots[i].error.clone().map_or(Ok(()), verr)
     }
 
     /// Reset every slot that was reported finished in an earlier poll, then collect everything that happened
