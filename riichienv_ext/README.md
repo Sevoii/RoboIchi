@@ -7,6 +7,9 @@ Apache-2.0 Rust crate + pyo3 module extending [RiichiEnv](https://github.com/sml
   (including the two-stage kan-select and red-five rules).
 * `events` -- mjai events -> event / kyoku / outcome rows identical to the shard format of
   `bot/preprocess.py`, plus per-seat perspective masking.
+* `tokenizer` / `tokseq` / `shanten` -- the game **tokenizer** (spec `docs/plans/tokenizer_plan.md` v4): turns the
+  omniscient event-row stream into player-view / omniscient token sequences + decision targets. See
+  [Tokenizer](#tokenizer) below.
 
 Clean-room: written from the behavioural specs in `docs/plans/riichienv_ext_plan.md` (section 3); no libriichi /
 Mortal source was used.
@@ -64,3 +67,154 @@ pytest tests/py                  # codec round trip, encoder == bot/preprocess.p
 ```
 
 The path dependency on `riichienv-core` is in `Cargo.toml`; the core is used *without* its `python` feature.
+
+## Tokenizer
+
+Spec: `docs/plans/tokenizer_plan.md` (v4). One implementation for training and self-play: a streaming Rust state
+machine (`src/tokenizer.rs`), batch driver / output / augmentation (`src/tokseq.rs`), a clean-room shanten and wait
+calculator (`src/shanten.rs`), pyo3 bindings (`src/pybind.rs`) and a slow independent Python reference
+(`tests/py/ref_tokenizer.py`, tests only).
+
+### Python API
+
+```python
+import riichienv_ext as X
+
+# batch: one game, one view
+out = X.tokenize_game(game, seat=0)                  # player view of seat 0 (relative seats)
+out = X.tokenize_game(game, omniscient=True)         # omniscient view (absolute seats)
+out = X.tokenize_game(game, seat=1, aux=True, suit_perm="random", seed=3, history_dropout=0.15, max_len=2048)
+```
+
+`game` is `bot.shard_dataset.Shard.game(g)` (nested dict `events` / `kyoku` / `outcome` / `decisions`, game-local event
+rows) or the flat `ev_*/ky_*/oc_*[/dec_*]` arrays of `encode_events`. `decisions` is optional (without it no decision
+rows / pass tokens are produced and our other ACT tokens are synthesised from our own event rows).
+
+| argument | meaning |
+|---|---|
+| `seat` / `omniscient` | one view per call (`seat=0..3`, or `omniscient=True`); loop over seats for all four |
+| `aux` | also emit the auxiliary targets (costs one shanten + three wait computations per decision) |
+| `suit_perm` | `None`, a permutation `(0,1,2)` (`perm[old_suit] = new_suit`, suits m,p,s) or `"random"` (needs `seed` for reproducibility) |
+| `drop_rounds` | drop that many earliest rounds (clamped so one round remains) |
+| `history_dropout`, `seed` | with probability p drop a random number (1..n-1) of earliest rounds; deterministic given `seed` |
+| `max_len` | length cap (default 2048): earliest whole rounds are dropped until the framed sequence fits (the last round is never split) |
+| `extra_weights` | optional `uint8[n_decision_rows]` (all seats, shard order) weight hints, e.g. 2 for curated-hard / Mortal-hard; the recorded weight is `max(hint, computed)` and a forced decision always stays 0 |
+| `rule_flags` | caller bits (0xE000) copied into `GAME_START.flags` |
+
+Streaming (live play): `t = X.Tokenizer(seat=0 | omniscient=True, aux=False)`, then
+
+```python
+t.push_event(ev_type, actor, target, pai, flags, consumed, kyoku=None, outcome=None)  # one shard-schema event row
+t.push_mjai(event_dict_or_json)       # same, from an omniscient mjai event (what RiichiEnv / VecEnv log)
+t.push_action(seat, action, mask=None, kan_select=False, extra_weight=0, consumed=None)
+out = t.tokens(drop_rounds=0, max_len=2048, suit_perm=None, seed=None)   # same dict as tokenize_game
+t.n_tokens(); t.ended(); t.final_scores()
+```
+
+`kyoku` (for `start_kyoku`) is a dict `bakaze, kyoku, honba, kyotaku, oya, dora_marker, scores[4], tehais[4][13]`;
+`outcome` (for `hora` / `ryukyoku`) a dict `deltas[4], ura_markers, (kind, actor, target)`. Feed **omniscient** rows.
+Call `push_action` for **every** decision of every seat right after the event row it belongs to (in live play: right
+after the event row that opened the decision window, before the next row): only the view seat's actions become
+tokens, but every seat's ron choice is needed for the sanchahou rule. `action` is the Mortal-46 index (or the de-red
+tile type for `kan_select=True`); `mask=None` emits the token without recording a decision. The token of an action is
+emitted *immediately* (action insertion rule); the later event row of our own action only confirms it and patches
+what the decision does not know (`tsumogiri`, aka-exact meld tiles, `hand`). Chosen-but-preempted actions are simply
+never pushed. Helpers: `X.shanten_counts(counts34, n_melds)`, `X.waits_counts(...)`, `X.dora_of(tile37)`,
+`X.perm_tile(t, perm)`, `X.perm_mask(mask, perm)`, `X.KINDS`, `X.NUM_FEATURES`, `X.HAND_SIZE`.
+
+### Output arrays (length `L` = tokens, `D` = decisions, view = player or omniscient)
+
+| key | dtype / shape | meaning |
+|---|---|---|
+| `kind` | u8 `[L]` | token kind, see below |
+| `actor`, `target` | u8 `[L]` | seats: relative to the view seat (0 self, 1 shimocha, 2 toimen, 3 kamicha) in player view, absolute in omniscient; 255 none |
+| `tile`, `tile2` | u8 `[L]` | Tile37 (0-33, 34-36 aka, 255 none); `tile2` = drawn tile of an omniscient OPP_TURN |
+| `sub` | u8 `[L]` | ROUND_END outcome (0 tsumo, 1 ron, 2 exhaustive, 3 nagashi mangan, 4 kyuushu, 5 suufon renda, 6 suucha riichi, 7 suukaikan, 8 sanchahou); OPP_CALL / ACT_KAN_SELECT call type (0 chi, 1 pon, 2 daiminkan, 3 kakan, 4 ankan); ACT_CHI type (0 low, 1 mid, 2 high); else 255 |
+| `flags` | u16 `[L]` | bit0 tsumogiri, 1 riichi declare, 2 rinshan, 3 last tile (haitei/houtei), 4 chankan, 5 truncated, 6 after-call discard, 7 omniscient view (GAME_START), 8-11 nagashi qualifiers (ROUND_END, bit `8 + relative seat`), 12 winner (REVEAL), 13-15 `rule_flags` (GAME_START) |
+| `meld` | u8 `[L,4]` | aka-exact meld tiles, sorted, 255-padded (chi/pon: the 2 hand tiles; daiminkan: 3 hand tiles; kakan: the 3 tiles of the pon; ankan: 4 tiles). URA: the 4 extra ura indicators |
+| `round_idx`, `turn` | u8 `[L]` | `bakaze*4 + kyoku-1` (0-15); own draw count in the round (omniscient: total draws // 4), capped 25 |
+| `numeric` | f16 `[L,28]` | see below |
+| `hand` | u8 `[L,37]` | own concealed hand *after* the token: 34 type counts (red fives included in 4/13/22) + 3 red-five flags; player view only (zeros in omniscient) |
+| `reveal` | u8 `[L,37]` | revealed hand (REVEAL tokens), same layout |
+| `hands4` | u8 `[L,4,37]` | omniscient view only: all four concealed hands (absolute seats) after the token |
+| `dec_pos` | u16 `[D]` | position of the decision (the token the model sees last) |
+| `dec_target` | u8 `[D]` | Mortal-46 action (0-45) or, for `dec_kan_select`, the de-red tile type 0-33 |
+| `dec_mask` | u64 `[D]` | the shard legal mask (kan-select: bits 0-33) |
+| `dec_kan_select` | bool `[D]` | |
+| `dec_weight` | f16 `[D]` | forced (one legal action) 0, easy 1, all-last / hint 2 |
+| `aux_opp_tenpai` u8 `[D,3]`, `aux_waits` u8 `[D,3,34]`, `aux_shanten` i8 `[D]`, `aux_outcome` u8 `[D]` | | with `aux=True`: opponents (relative 1,2,3) tenpai flag and wait types, own shanten (hand incl. melds), round-outcome class (0 own tsumo, 1 own ron, 2 deal-in, 3 opp tsumo, 4 opp ron, 5 exhaustive tenpai, 6 exhaustive noten, 7 abortive, 8 nagashi (own), 9 nagashi (other)) |
+| `n_dropped_rounds` | i64 `[1]` | rounds cut off by dropout / cap |
+
+Token kinds: `0 GAME_START, 1 ROUND_START, 2 DORA, 3 ROUND_END, 4 REVEAL, 5 URA, 6 GAME_END, 7 SELF_DRAW, 8 OPP_TURN,
+9 OPP_DRAW, 10 OPP_CALL, 11 RIICHI_ACCEPTED, 12 ACT_DISCARD, 13 ACT_RIICHI, 14 ACT_CHI, 15 ACT_PON, 16 ACT_KAN,
+17 ACT_KAN_SELECT, 18 ACT_AGARI, 19 ACT_RYUKYOKU, 20 ACT_PASS` (`X.KINDS`). ROUND_START: `actor` oya, `target` own seat
+wind, `tile` first dora indicator. URA: `tile` + `meld` = up to 5 ura indicators. The omniscient view has no ACT tokens,
+no SELF_DRAW and no decisions: every seat is an OPP_TURN / OPP_DRAW / OPP_CALL with visible draws.
+
+`numeric` (f16, 28 features; all scores in view order, `/1e5`): `0-3` scores, `4-6` self minus each opponent, `7-10`
+one-hot of own placement (ties: earlier seat), `11` honba/10, `12` kyotaku/10, `13` tiles left/70, `14` turn/18,
+`15-18` ROUND_END deltas, `19` dora count in hand+melds, `20` red fives in hand+melds, `21-24` rank/3 of every seat
+(view order; this is what the omniscient view has instead of 7-10). Which features a kind fills: ROUND_START
+0-14,19-24; RIICHI_ACCEPTED 0-10,12-14,19-24; ROUND_END 0-12,15-18,21-24 (values after that outcome); GAME_END
+0-10,21-24 (final scores incl. leftover riichi sticks to the top); every in-round token 13,14,19,20; GAME_START /
+REVEAL / URA none. Player-view dora/aka features are zero in the omniscient view.
+
+### Decisions where the spec was ambiguous or the data disagrees
+
+1. **ACT tokens are emitted at decision time**, not when our own event row arrives (the row then patches
+   `tsumogiri`, the aka-exact meld tiles, `hand`). A double ron needs this (the second winner's ACT_AGARI must sit
+   right after the discard, before the first ROUND_END) and sanchahou has no hora rows at all. Without decisions
+   (event-only input) the ACT tokens are synthesised from our own event rows instead.
+2. **Sanchahou in the shards**: the three ron-capable seats' rows are labelled `pass` (45), not `ron` (43) - the log has
+   no hora rows. Rule used: three seats with bit 43 in their mask on the discard right before an abort, or three
+   executed ron actions (live). Our own pass in such a window is **rewritten** to ACT_AGARI / `dec_target` 43 (it must
+   have been a ron). 15 + 9 rows in the two full test shards.
+3. **Suucha riichi**: the 4th riichi declaration has *no* `reach_accepted` row in the shards (`reach, dahai, ryukyoku`);
+   it is detected after the riichi discard when three riichi are already accepted. The spec's "after the 4th
+   reach_accepted" form (RiichiEnv logs) is handled too.
+4. **Call on a riichi discard**: the log order is `dahai, reach_accepted, chi/pon`. Our ACT_CHI/ACT_PON is inserted
+   right after the OPP_TURN (before RIICHI_ACCEPTED), so the *discard-after-call decision position is RIICHI_ACCEPTED*
+   (not ACT_CHI/ACT_PON as in the spec's decision table); its next token is still ACT_DISCARD.
+5. `ACT_KAN_SELECT.tile` is the **de-aka type** (spec 3.5, = the policy target); the concrete tiles are in `meld`. For
+   `OPP_CALL` the spec 2.1 layout is used (kakan: added tile, daiminkan: called tile, ankan: de-aka type).
+6. Extra array `sub` for outcome kind / call type / chi type (the spec has no field for them); extra array `hands4`
+   (omniscient hands; the spec's single `hand` cannot express four hands).
+7. `numeric` has 28 features (spec "about 24"): per-seat ranks were added so the omniscient view carries final
+   ranks; bakaze / kyoku are recovered from `round_idx = bakaze*4 + kyoku-1`.
+8. REVEAL / URA tokens are flushed at `end_kyoku`, after *all* ROUND_END tokens (so a double ron is two consecutive
+   ROUND_ENDs, then REVEAL a, [URA a], REVEAL b, [URA b]). A ron winner's revealed hand includes the winning tile.
+   Tenpai reveals (exhaustive draw only) are in view order. No REVEAL for a kyuushu declarer or for nagashi mangan.
+9. **Tenpai set at an exhaustive draw** comes from the public noten payments (deltas) and only falls back to the tracked
+   hands when nothing was paid (all or nobody tenpai). The tracked hands (shanten 0) agree with the payments on
+   31702 of 31704 draws in two shards; both exceptions are 1-seat differences.
+10. `tsumogiri` is taken from the row, never recomputed (the flag differs from "tile == drawn tile" in 102 of 24619
+    discards of the fixture). Live play without it assumes `tile == drawn tile`.
+11. `AFTER_CALL` marks only the discard right after a chi/pon (no draw). A rinshan draw with an intervening `dora` row
+    is not merged: OPP_DRAW, DORA, OPP_TURN.
+12. All-last = `round_idx >= 7` (South 4 or later, hanchan assumption). Dora count feature = hand + melds.
+13. Rank ties (placement, final ranks) are broken by absolute seat index (Tenhou rule), so the placement features are
+    not rotation-invariant at exactly tied scores (the rotation test ignores those entries).
+14. Red/plain five ordering in `meld`: the red five sorts *before* the plain five.
+15. Nagashi mangan: every discard of the seat is a terminal/honor and none was called; at least one qualifier turns the
+    exhaustive draw into ROUND_END(nagashi), `flags` bits 8-11 mark each qualifier (relative seats).
+16. GAME_START carries the absolute starting seat in `actor` (player view); `GAME_END` has the leftover-stick-adjusted
+    final scores (matches `g_final_scores` on every fixture game).
+
+### Tests, build
+
+```
+maturin develop --release            # build the module
+cargo test --release && cargo clippy --release
+pytest tests/py                      # codec / events / mask oracle / tokenizer (full-shard tests need the main checkout's data/shards)
+python tests/py/make_golden.py       # regenerate tests/fixtures/golden_games.npz from the full shards
+```
+
+`tests/py/test_tokenizer.py` covers: Rust == Python reference on the 50-game fixture (all views), every shard decision
+row -> exactly one position / matching next token / unchanged mask (fixture + 2 full shards), golden sequences
+(riichi, chi, pon, ankan/kakan/daiminkan + rinshan, double ron, chankan single / double, riichi-discard response
+window with pass and ron, kyuushu, suufon, suucha, sanchahou, suukaikan, nagashi incl. a synthetic two-qualifier
+round, West extension, GAME_END), streaming == batch (rows and mjai dicts, prefix stability), no-leak (randomised
+hidden tiles), seat rotation, suit swap (all 6 permutations, all token fields, dora/mask exhaustive), truncation
+framing and cap, ryukyoku classification over 3 full shards with deltas cross-check, RiichiEnv random games through
+`push_mjai` (ryukyoku reasons), throughput.
+TODO (WP-C): "VecEnv live == shards" and the preempted-response replay test.
