@@ -4,7 +4,7 @@ name = "riichienv-ext"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Mortal-46 action codec and event-row encoder on top of RiichiEnv"
+description = "Mortal-46 action codec, event-row encoder and batched VecEnv on top of RiichiEnv"
 publish = false
 
 [lib]
@@ -17,11 +17,11 @@ crate-type = ["cdylib", "rlib"]
 # second copy of RiichiEnv's pyclasses.
 riichienv-core = { path = "C:/Users/a/PycharmProjects/RoboIchi/third_party/RiichiEnv/riichienv-core", default-features = false }
 serde_json = "1.0"
+rayon = "1.10"
+rand = "0.10.1"
+flate2 = "1"
 pyo3 = { version = "0.29.2", optional = true }
 numpy = { version = "0.29.0", optional = true }
-
-[dev-dependencies]
-rand = "0.10.1"
 
 [features]
 default = []
