@@ -98,7 +98,7 @@ accepts a raw `poll()` dict (all seats, optional `controlled` mask) for use outs
 * **Kokushi robbing an ankan** (`allows_ron_on_ankan_for_kokushi_musou`, Mjsoul preset) is unsupported: libriichi
   never offers that ron. `MortalAgent.check_rule(rule)` / `mortal_agent.check_rule` raises `ValueError` for such
   rules (dict, `GameRule`, or `"mjsoul"`), and strict mode raises `MortalParityError` when the window appears.
-  Call `check_rule` with the rule you give to `VecEnv`/the arena.
+  Before loading model weights, pass the rule you give to `VecEnv` or the arena to `MortalAgent.check_rule(rule)`.
 * **Agari guard.** `agari_guard=True` (default, stock behaviour) uses the new `PlayerState.rule_based_agari()`
   python method: if the chosen action is 43 and the guard vetoes it, take the best other Q action (like native).
   `roboichi.agents.mortal_agent:mortal_unguarded` / `agari_guard=False` disable it.

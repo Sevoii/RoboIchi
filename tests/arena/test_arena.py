@@ -57,6 +57,34 @@ class Spy(SeatAgent):
         return self.inner.act(batch)
 
 
+@pytest.mark.parametrize("via_factory", [False, True])
+def test_callable_rule_hook_rejects_before_play(monkeypatch, via_factory):
+    import sys
+
+    import riichienv_ext
+
+    rule = object()
+
+    def policy(batch):
+        pytest.fail("rejected agent reached play")
+
+    def reject(received_rule):
+        assert received_rule is rule
+        raise ValueError("rule rejected by callable")
+
+    def unexpected_env(*args, **kwargs):
+        pytest.fail("arena constructed VecEnv after rule rejection")
+
+    policy.check_rule = reject
+    monkeypatch.setattr(riichienv_ext, "VecEnv", unexpected_env)
+    if via_factory:
+        monkeypatch.setattr(sys.modules[__name__], "rejecting_policy_factory", lambda: policy, raising=False)
+    spec = f"{__name__}:rejecting_policy_factory" if via_factory else policy
+
+    with pytest.raises(ValueError, match="rule rejected by callable"):
+        run_arena(spec, "first", [0], rule=rule)
+
+
 def test_parse_seeds():
     assert parse_seeds("0:3,10,12:14") == [0, 1, 2, 10, 12, 13]
     with pytest.raises(ValueError):

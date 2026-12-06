@@ -116,6 +116,37 @@ class ArenaFeed:
                           kan_select=p["kan_select"].copy(), new_game=newg, arrays=arrays)
 
 
+def test_player_state_json_hides_opponent_tiles(monkeypatch):
+    env = chained_kakan_env()
+    poll = env.poll()
+    monkeypatch.setattr(MortalAgent, "_load", lambda self: None)
+    agent = MortalAgent(agari_guard=False)
+    events_by_seat = {}
+
+    class RecordingPlayerState:
+        def __init__(self, seat):
+            self.events = events_by_seat[seat] = []
+
+        def update(self, payload):
+            self.events.append(json.loads(payload))
+
+    monkeypatch.setattr(riichi.state, "PlayerState", RecordingPlayerState)
+    agent._feed(poll, [(0, seat, seat, True) for seat in range(4)])
+
+    for seat, events in events_by_seat.items():
+        [start] = [event for event in events if event["type"] == "start_kyoku"]
+        assert len(start["tehais"]) == 4
+        for owner, hand in enumerate(start["tehais"]):
+            if owner == seat:
+                assert len(hand) == 13 and "?" not in hand
+            else:
+                assert hand == ["?"] * 13
+        [draw] = [event for event in events if event["type"] == "tsumo"]
+        assert draw["actor"] == 0
+        assert draw["pai"] == (TILES[T2] if seat == 0 else "?")
+    assert set(events_by_seat) == {0, 1, 2, 3}
+
+
 def native_obs(env, slot, seat, kan_select, legacy):
     """Observation of a fresh libriichi PlayerState fed the omniscient log (what native Mortal sees).  In the legacy
     event order the trailing dora of a `kakan, dora` slice comes after the chankan answer."""
@@ -361,7 +392,26 @@ def test_agari_guard_veto_and_allowed_win():
 
 
 # ------------------------------------------------------------------------------------------- strict / rules
+@pytest.mark.parametrize(("alternatives", "expected"), [
+    ([+0.0, -0.0], 0),
+    ([+0.0, +0.0, -0.0], 1),
+    ([-0.0, -0.0], 1),
+])
+def test_agari_guard_orders_signed_zeros(monkeypatch, alternatives, expected):
+    monkeypatch.setattr(MortalAgent, "_load", lambda self: None)
+    agent = MortalAgent(agari_guard=True)
+    veto = _lastplace_state([14500, 30500, 20500, 34500])
+    q = np.full(46, -np.inf, dtype=np.float32)
+    q[:len(alternatives)] = alternatives
+    q[43] = 5.0
+    assert agent._choose(q, veto, False) == expected
+    assert agent.stats["agari_vetoed"] == 1
+
+
 def test_check_rule_rejects_kokushi_on_ankan():
+    MortalAgent.check_rule("tenhou")
+    with pytest.raises(ValueError):
+        MortalAgent.check_rule("mjsoul")
     with pytest.raises(ValueError, match="kokushi"):
         MA.check_rule({"allows_ron_on_ankan_for_kokushi_musou": True})
     with pytest.raises(ValueError):
