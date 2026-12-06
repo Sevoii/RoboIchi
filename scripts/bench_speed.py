@@ -19,9 +19,9 @@ CACHE = Path("C:/Users/a/PycharmProjects/RoboIchi/runs/bench_cache")
 
 def get_batches(tpb, n, cfg):
     CACHE.mkdir(parents=True, exist_ok=True)
-    p = CACHE / f"b_{tpb}_{n}.pkl"
+    p = CACHE / f"b_{tpb}_{n}.pt"
     if p.exists():
-        return pickle.loads(p.read_bytes())
+        return torch.load(p, weights_only=False)
     from roboichi.data.pretrain import PretrainDataset, make_loader
     d = cfg["data"]
     ds = PretrainDataset(Path("C:/Users/a/PycharmProjects/RoboIchi/data/index/games.npz"), "train", seat="random",
@@ -29,7 +29,7 @@ def get_batches(tpb, n, cfg):
     ld = make_loader(ds, tpb, 6, 64, 128, pin_memory=False)
     ld.generator = torch.Generator().manual_seed(0)
     bs = list(islice(iter(ld), n))
-    p.write_bytes(pickle.dumps(bs))
+    torch.save(bs, p)
     return bs
 
 
