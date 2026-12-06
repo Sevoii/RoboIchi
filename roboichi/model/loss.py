@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from riichienv_ext import KINDS
+
 from .embed import CATEGORICAL, NONE
 
 IGNORE = -100
@@ -45,14 +47,20 @@ def policy_terms(out, batch):
     return ce, pred == target
 
 
+ACT_MIN, ACT_MAX = KINDS["ACT_DISCARD"], KINDS["ACT_PASS"]  # contiguous action-token kinds
+
+
 def _next_targets(batch):
-    """Next-token targets for positions t (target = token t+1); ignore at decision positions, pads, hidden fields."""
+    """Next-token targets for source positions t (target = token t+1).
+
+    Sources are non-action tokens only (kind outside the tokenizer's ACT_* range); padding and hidden (255)
+    target fields are ignored.
+    """
     kind, actor, tile = (batch[k].long() for k in ("kind", "actor", "tile"))
     valid = batch["attention_mask"]
     nxt_valid = torch.zeros_like(valid)
     nxt_valid[:, :-1] = valid[:, 1:]
-    use = valid & nxt_valid
-    use[batch["dec_batch"], batch["dec_pos"]] = False
+    use = valid & nxt_valid & ~((kind >= ACT_MIN) & (kind <= ACT_MAX))
 
     def shift(x):
         y = torch.full_like(x, NONE)
@@ -66,41 +74,62 @@ def _next_targets(batch):
     return t_kind, t_actor, t_tile
 
 
-def _mean_ce(logits, target):
+def _sum_ce(logits, target):
     keep = target != IGNORE
     if not keep.any():
         return logits.sum() * 0.0
-    return F.cross_entropy(logits[keep].float(), target[keep])
+    return F.cross_entropy(logits[keep].float(), target[keep], reduction="sum")
 
 
-def pretrain_loss(out, batch, cfg: LossConfig, hl=None):
-    """Returns (total, terms dict of detached floats-as-tensors, extras dict with per-decision tensors)."""
+def denominators(batch):
+    """Normalisers of every loss term for one batch (python floats). Sum them over an accumulation window and pass
+    the result to ``pretrain_loss(..., denoms=...)`` so that the window's gradient equals that of one combined batch."""
+    w = batch["dec_weight"].float()
+    n = len(w)
+    tk, ta, tt = _next_targets(batch)
+    return {"policy": float(w.sum()), "next_kind": float((tk != IGNORE).sum()), "next_actor": float((ta != IGNORE).sum()),
+            "next_tile": float((tt != IGNORE).sum()), "tenpai": 3.0 * n,
+            "waits": float(batch["aux_opp_tenpai"].float().sum()), "shanten": float(n), "outcome": float(n),
+            "tokens": float(batch["attention_mask"].sum()), "q": float((w > 0).sum())}
+
+
+def add_denoms(a, b):
+    return {k: a.get(k, 0.0) + b[k] for k in b}
+
+
+def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
+    """Returns (total, terms dict of detached values, extras dict with per-decision tensors).
+
+    Every term is (sum over this batch) / denominator, with denominators from ``denoms`` (accumulation window)
+    or from this batch alone.
+    """
+    d = denoms or denominators(batch)
+    cl = lambda k: max(d[k], 1e-6 if k == "policy" else 1.0)  # noqa: E731
     w = batch["dec_weight"].float()
     ce, correct = policy_terms(out, batch)
-    wsum = w.sum().clamp(min=1e-6)
-    policy = torch.where(w > 0, ce, 0.0).mul(w).sum() / wsum  # weight-0 rows never contribute (even if inf)
-    terms = {"policy": policy}
+    terms = {"policy": torch.where(w > 0, ce, 0.0).mul(w).sum() / cl("policy")}  # weight-0 rows never contribute
 
     if any(getattr(cfg, k) for k in ("w_next_kind", "w_next_actor", "w_next_tile")) and "next" in out:
         tk, ta, tt = _next_targets(batch)
-        terms["next_kind"] = _mean_ce(out["next"]["kind"], tk)
-        terms["next_actor"] = _mean_ce(out["next"]["actor"], ta)
-        terms["next_tile"] = _mean_ce(out["next"]["tile"], tt)
+        terms["next_kind"] = _sum_ce(out["next"]["kind"], tk) / cl("next_kind")
+        terms["next_actor"] = _sum_ce(out["next"]["actor"], ta) / cl("next_actor")
+        terms["next_tile"] = _sum_ce(out["next"]["tile"], tt) / cl("next_tile")
     tenpai = batch["aux_opp_tenpai"].float()
-    terms["tenpai"] = F.binary_cross_entropy_with_logits(out["tenpai"].float(), tenpai)
+    terms["tenpai"] = F.binary_cross_entropy_with_logits(out["tenpai"].float(), tenpai, reduction="sum") / cl("tenpai")
     wb = F.binary_cross_entropy_with_logits(out["waits"].float(), batch["aux_waits"].float(), reduction="none").mean(-1)
-    terms["waits"] = (wb * tenpai).sum() / tenpai.sum().clamp(min=1)
+    terms["waits"] = (wb * tenpai).sum() / cl("waits")
     sh = (batch["aux_shanten"].long() + 1).clamp(0, out["shanten"].shape[-1] - 1)
-    terms["shanten"] = F.cross_entropy(out["shanten"].float(), sh)
-    terms["outcome"] = F.cross_entropy(out["outcome"].float(), batch["aux_outcome"].long())
-    terms["lb"], terms["z"] = out["lb"], out["z"]
+    terms["shanten"] = F.cross_entropy(out["shanten"].float(), sh, reduction="sum") / cl("shanten")
+    terms["outcome"] = F.cross_entropy(out["outcome"].float(), batch["aux_outcome"].long(), reduction="sum") / cl("outcome")
+    ntok = float(batch["attention_mask"].sum())
+    terms["lb"], terms["z"] = out["lb"] * ntok / cl("tokens"), out["z"] * ntok / cl("tokens")
 
-    total = policy + sum(getattr(cfg, f"w_{k}") * terms[k] for k in
-                         ("next_kind", "next_actor", "next_tile", "tenpai", "waits", "shanten", "outcome", "lb", "z")
-                         if k in terms)
+    total = terms["policy"] + sum(getattr(cfg, f"w_{k}") * terms[k] for k in
+                                  ("next_kind", "next_actor", "next_tile", "tenpai", "waits", "shanten", "outcome",
+                                   "lb", "z") if k in terms)
     if cfg.w_q > 0:
         qt = batch[cfg.q_target_key]  # [N] return of the taken action
         q = out["q_logits"].gather(1, batch["dec_target"][:, None, None].expand(-1, 1, out["q_logits"].shape[-1]))[:, 0]
-        terms["q"] = (hl.loss(q, qt) * (w > 0)).sum() / (w > 0).sum().clamp(min=1)
+        terms["q"] = (hl.loss(q, qt) * (w > 0)).sum() / cl("q")
         total = total + cfg.w_q * terms["q"]
     return total, {k: v.detach() for k, v in terms.items()}, {"ce": ce.detach(), "correct": correct}

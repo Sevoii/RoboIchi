@@ -25,7 +25,8 @@ import torch
 from roboichi.data.index import DATA_ROOT
 from roboichi.data.pretrain import PretrainDataset, make_loader
 from roboichi.model import MahjongModel, preset
-from roboichi.model.loss import LossConfig, pretrain_loss
+from roboichi.data.pretrain import expand_dec_mask
+from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss
 
 
 def repo_root():
@@ -190,8 +191,7 @@ class Trainer:
         self.amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "none": None}[amp]
         self.scaler = torch.amp.GradScaler("cuda", enabled=amp == "fp16" and cuda)
         d = cfg["data"]
-        self.accum = max(1, round(t["tokens_per_step"] / d["tokens_per_batch"]))
-        self.step = self.epoch = self.batch_in_epoch = 0
+        self.step = self.epoch = self.batch_in_epoch = self.attempts = 0
         self.best_val = float("inf")
         self._skip = 0
         self.train_factory = train_factory
@@ -216,8 +216,11 @@ class Trainer:
         ds = PretrainDataset(self._index_path(), d["train_split"], seat=d["seat"], suit_perm=d["suit_perm"],
                              history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
                              epoch=epoch)
-        return iter(make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
-                                pin_memory=self.device.type == "cuda"))
+        loader = make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
+                             pin_memory=self.device.type == "cuda")
+        # Dedicated generator: creating the iterator must not consume (or depend on) the global torch RNG.
+        loader.generator = torch.Generator().manual_seed(self.cfg["train"]["seed"] * 1_000_003 + epoch)
+        return iter(loader)
 
     def val_batches(self):
         if self._val is None:
@@ -225,6 +228,7 @@ class Trainer:
             ds = PretrainDataset(self._index_path(), d["val_split"], seat="random", max_len=d["max_len"], seed=0)
             loader = make_loader(ds, d["tokens_per_batch"], d["eval_workers"], d["pad_to_multiple"],
                                  d["bucket_size"], pin_memory=False)
+            loader.generator = torch.Generator().manual_seed(12345)
             self._val = list(islice(iter(loader), d["eval_batches"]))
         return self._val
 
@@ -245,42 +249,60 @@ class Trainer:
     def _autocast(self):
         return torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None)
 
+    def _window(self):
+        """Pull micro-batches until the real-token budget of one optimizer step is reached."""
+        budget, window, tokens = self.cfg["train"]["tokens_per_step"], [], 0
+        while tokens < budget:
+            b = next(self.stream)
+            window.append(b)
+            tokens += int(b["attention_mask"].sum())
+        return window, tokens
+
     def train_step(self):
         self.model.train()
         if self.stream is None:
             self.stream = self._micro_batches()
         for opt in self.opts.values():
             opt.zero_grad(set_to_none=True)
-        acc, tokens, padded = {}, 0, 0
+        window, tokens = self._window()
+        denoms = {}
+        for b in window:
+            denoms = add_denoms(denoms, denominators(b))
+        acc, padded = {}, sum(b["attention_mask"].numel() for b in window)
         t0 = time.time()
-        for _ in range(self.accum):
-            b = next(self.stream)
-            tokens += int(b["attention_mask"].sum())
-            padded += b["attention_mask"].numel()
+        for b in window:
             b = to_device(b, self.device)
             with self._autocast():
                 out = self.fwd(b)
-                loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl)
-            self.scaler.scale(loss / self.accum).backward()
+                loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl, denoms)
+            self.scaler.scale(loss).backward()
             terms["total"] = loss.detach()
             for k, v in terms.items():
-                acc[k] = acc.get(k, 0.0) + float(v) / self.accum
+                acc[k] = acc.get(k, 0.0) + float(v)
         for opt in self.opts.values():
             self.scaler.unscale_(opt)
         gn = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"]))
-        if math.isfinite(gn):
+        scale_before = self.scaler.get_scale() if self.scaler.is_enabled() else None
+        ok = math.isfinite(gn)
+        if ok:
             for opt in self.opts.values():
                 self.scaler.step(opt)
         self.scaler.update()
-        for s in self.scheds.values():
-            s.step()
-        self.step += 1
+        if scale_before is not None and self.scaler.get_scale() < scale_before:
+            ok = False  # fp16 overflow: GradScaler skipped the update
+        self.attempts += 1
+        if ok:  # skipped updates consume neither the LR schedule nor the step budget
+            for s in self.scheds.values():
+                s.step()
+            self.step += 1
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         dt = time.time() - t0
-        rec = {"step": self.step, "epoch": self.epoch, **{f"loss/{k}": v for k, v in acc.items()},
+        rec = {"step": self.step, "attempt": self.attempts, "skipped": not ok, "epoch": self.epoch,
+               **{f"loss/{k}": v for k, v in acc.items()},
                "grad_norm": gn, "lr_adamw": self.opts["adamw"].param_groups[0]["lr"],
-               "tokens": tokens, "tokens_per_s": tokens / dt, "padded_tokens_per_s": padded / dt, "step_s": dt}
+               "tokens": tokens, "tokens_per_s": tokens / dt, "padded_tokens_per_s": padded / dt, "step_s": dt,
+               "microbatches": len(window)}
         if self.device.type == "cuda":
             rec["mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
         return rec
@@ -289,7 +311,7 @@ class Trainer:
     def evaluate(self):
         self.model.eval()
         n_cls = 7
-        S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0,
+        S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0, "kan_forced": 0,
              "wt_n": np.zeros(3), "wt_c": np.zeros(3), "bit_n": np.zeros(n_cls), "bit_c": np.zeros(n_cls)}
         terms_sum, usage, nb = {}, 0.0, 0
         for cpu in self.val_batches():
@@ -298,10 +320,15 @@ class Trainer:
                 out = self.fwd(b)
                 _, terms, ex = pretrain_loss(out, b, self.lcfg, self.model.heads.hl)
             w, ce, ok = b["dec_weight"].float(), ex["ce"].float(), ex["correct"].float()
-            S["nll"] += float((w * ce).sum()); S["w"] += float(w.sum()); S["acc_w"] += float((w * ok).sum())
+            pos = w > 0  # forced rows (weight 0) may carry masked-out targets (inf CE): never multiply them
+            S["nll"] += float(torch.where(pos, ce, 0.0).mul(w).sum()); S["w"] += float(w.sum())
+            S["acc_w"] += float((w * ok).sum())
             S["n"] += len(w); S["correct"] += float(ok.sum())
             ks = b["dec_kan_select"]
-            S["kan_n"] += int(ks.sum()); S["kan_c"] += float(ok[ks].sum())
+            legal_tiles = expand_dec_mask(b["dec_mask"])[:, :34].sum(-1)
+            comp = ks & (legal_tiles >= 2)
+            S["kan_n"] += int(comp.sum()); S["kan_c"] += float(ok[comp].sum())
+            S["kan_forced"] += int((ks & ~comp).sum())
             wi = (w.round().long()).clamp(0, 2)
             for i in range(3):
                 S["wt_n"][i] += int((wi == i).sum()); S["wt_c"][i] += float(ok[wi == i].sum())
@@ -313,10 +340,11 @@ class Trainer:
                 terms_sum[k] = terms_sum.get(k, 0.0) + float(v)
             usage = usage + out["usage"].float().cpu().numpy()
             nb += 1
-        div = lambda a, b: float(a / b) if b else float("nan")  # noqa: E731
+        div = lambda a, b: float(a / b) if b else None  # noqa: E731
         names = ["forced", "all_last", "call", "riichi", "push_fold", "near_tenpai", "extra"]
         rec = {"val/policy_nll": div(S["nll"], S["w"]), "val/acc_weighted": div(S["acc_w"], S["w"]),
-               "val/acc": div(S["correct"], S["n"]), "val/kan_select_acc": div(S["kan_c"], S["kan_n"]),
+               "val/acc": div(S["correct"], S["n"]), "val/kan_select_acc": div(S["kan_c"], S["kan_n"]), "val/kan_select_n": S["kan_n"],
+               "val/kan_select_forced": S["kan_forced"],
                "val/n_decisions": S["n"]}
         for i in range(3):
             rec[f"val/acc_w{i}"] = div(S["wt_c"][i], S["wt_n"][i])
@@ -349,8 +377,20 @@ class Trainer:
         ckpts = sorted(self.run_dir.glob("ckpt_*.pt"))
         return ckpts[-1] if ckpts else None
 
+    STREAM_KEYS = {"data": ("tokens_per_batch", "num_workers", "seat", "max_len", "history_dropout", "suit_perm",
+                            "pad_to_multiple", "bucket_size", "train_split"),
+                   "train": ("seed", "tokens_per_step")}
+
+    def check_stream_config(self, saved):
+        """The saved (epoch, batch offset) only identifies the same batches under the same stream settings."""
+        bad = [f"{sec}.{k}: saved {saved[sec][k]!r} != current {self.cfg[sec][k]!r}"
+               for sec, keys in self.STREAM_KEYS.items() for k in keys if saved[sec][k] != self.cfg[sec][k]]
+        if bad:
+            raise ValueError("cannot resume: data-stream settings changed: " + "; ".join(bad))
+
     def load(self, path):
         s = torch.load(path, map_location="cpu", weights_only=False)
+        self.check_stream_config(s["config"])
         self.model.load_state_dict(s["model"])
         for k, v in self.opts.items():
             v.load_state_dict(s["opts"][k])
@@ -364,20 +404,30 @@ class Trainer:
 
     # ---- loop -----------------------------------------------------------------------------------------------
     def log(self, rec):
+        def clean(x):
+            if isinstance(x, float) and not math.isfinite(x):
+                return None
+            if isinstance(x, list):
+                return [clean(i) for i in x]
+            return x
+        rec = {k: clean(v) for k, v in rec.items()}
         with open(self.metrics_path, "a") as f:
             f.write(json.dumps(rec) + "\n")
         if self.tb is not None:
             for k, v in rec.items():
-                if isinstance(v, (int, float)) and k != "step":
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "step":
                     self.tb.add_scalar(k, v, rec["step"])
 
     def run(self):
         t, start = self.cfg["train"], time.time()
         total, active = self.model.count_params()
         print(f"model {self.mcfg}\nparams total={total/1e6:.1f}M active/token={active/1e6:.1f}M "
-              f"accum={self.accum} device={self.device} amp={self.amp_dtype}", flush=True)
+              f"tokens/step={t['tokens_per_step']} device={self.device} amp={self.amp_dtype}", flush=True)
         while self.step < t["max_steps"]:
             rec = self.train_step()
+            if rec["skipped"]:
+                self.log(rec)
+                continue
             if self.step % t["log_every"] == 0 or self.step == 1:
                 self.log(rec)
                 print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f} "
@@ -387,8 +437,8 @@ class Trainer:
             if self.step % t["eval_every"] == 0 or last:
                 ev = {"step": self.step, **self.evaluate()}
                 self.log(ev)
-                print(f"  eval step {self.step} nll {ev['val/policy_nll']:.4f} acc_w {ev['val/acc_weighted']:.4f}", flush=True)
-                if ev["val/policy_nll"] < self.best_val:
+                print(f"  eval step {self.step} nll {ev['val/policy_nll']} acc_w {ev['val/acc_weighted']}", flush=True)
+                if ev["val/policy_nll"] is not None and ev["val/policy_nll"] < self.best_val:
                     self.best_val, best = ev["val/policy_nll"], True
             if self.step % t["ckpt_every"] == 0 or last or best:
                 self.save(best=best)

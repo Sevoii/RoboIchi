@@ -215,3 +215,95 @@ def test_checkpoint_roundtrip(tmp_path, small_batches):
         a.save()
     assert len(list((tmp_path / "a").glob("ckpt_*.pt"))) == 2
     assert not list((tmp_path / "a").glob("*.tmp"))
+
+
+def test_accumulation_matches_combined_batch(samples):
+    from roboichi.model.loss import add_denoms, denominators
+    torch.manual_seed(0)
+    m = MahjongModel(preset("tiny")).eval()
+    cfg = LossConfig(w_lb=0.0)
+    parts = [collate_pretrain(samples[:2], 64), collate_pretrain(samples[2:4], 64)]
+    whole = collate_pretrain(samples[:4], 64)
+
+    def grads(batches, denoms=None):
+        m.zero_grad()
+        for b in batches:
+            pretrain_loss(m(b), b, cfg, m.heads.hl, denoms)[0].backward()
+        return [p.grad.clone() for p in m.parameters() if p.grad is not None]
+
+    den = add_denoms(denominators(parts[0]), denominators(parts[1]))
+    assert den["policy"] > 0 and denominators(parts[0])["policy"] != denominators(parts[1])["policy"]
+    for a, b in zip(grads(parts, den), grads([whole]), strict=True):
+        torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-4)
+
+
+def test_next_token_sources_are_non_action_kinds(batch):
+    from riichienv_ext import KINDS
+    from roboichi.model.loss import IGNORE, _next_targets
+    tk, ta, tt = _next_targets(batch)
+    kind = batch["kind"].long()
+    is_act = (kind >= KINDS["ACT_DISCARD"]) & (kind <= KINDS["ACT_PASS"])
+    assert (tk[is_act] == IGNORE).all() and (ta[is_act] == IGNORE).all() and (tt[is_act] == IGNORE).all()
+    nxt_ok = torch.zeros_like(batch["attention_mask"])
+    nxt_ok[:, :-1] = batch["attention_mask"][:, 1:]
+    assert (tk[~is_act & batch["attention_mask"] & nxt_ok] != IGNORE).all()  # SELF_DRAW decision anchors included
+    anchors = (kind[batch["dec_batch"], batch["dec_pos"]] == KINDS["SELF_DRAW"])
+    assert anchors.any() and (tk[batch["dec_batch"], batch["dec_pos"]][anchors] != IGNORE).all()
+    assert (tk[~batch["attention_mask"]] == IGNORE).all()
+
+
+def test_eval_metrics_robust(tmp_path, small_batches):
+    cfg = _cfg(tmp_path)
+    b = dict(small_batches[0])
+    w = b["dec_weight"]
+    assert (w == 0).any()
+    mod = torch.where(b["dec_kan_select"], 34, 46)
+    b["dec_target"] = torch.where(w == 0, (b["dec_target"] + 1) % mod, b["dec_target"])  # illegal for forced rows
+    t = Trainer(cfg, tmp_path / "e", train_factory=lambda e: iter(small_batches), val_batches=[b])
+    ev = t.evaluate()
+    assert np.isfinite(ev["val/policy_nll"])
+    assert "val/kan_select_n" in ev and "val/kan_select_forced" in ev
+    b2 = dict(b, dec_kan_select=torch.zeros_like(b["dec_kan_select"]))
+    t._val = [b2]
+    ev = t.evaluate()
+    assert ev["val/kan_select_acc"] is None and ev["val/kan_select_n"] == 0
+    t.log({"step": 1, **ev, "x": float("nan")})
+    import json
+    json.loads(t.metrics_path.read_text().splitlines()[-1])
+    assert "NaN" not in t.metrics_path.read_text()
+
+
+def test_skipped_update_keeps_schedule(tmp_path, small_batches, monkeypatch):
+    t = Trainer(_cfg(tmp_path), tmp_path / "s", train_factory=lambda e: iter(small_batches), val_batches=[])
+    t.train_step()
+    lr_epochs = {k: s.last_epoch for k, s in t.scheds.items()}
+    real = torch.nn.utils.clip_grad_norm_
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **k: torch.tensor(float("inf")))
+    rec = t.train_step()
+    assert rec["skipped"] and t.step == 1 and t.attempts == 2
+    assert {k: s.last_epoch for k, s in t.scheds.items()} == lr_epochs
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", real)
+    assert not t.train_step()["skipped"] and t.step == 2
+
+
+def test_midepoch_resume_real_loader_with_dropout(tmp_path, sample_index):
+    cfg = _cfg(tmp_path)
+    cfg["model"]["dropout"] = 0.1
+    cfg["data"].update(index_path=str(sample_index), max_len=256, num_workers=0, bucket_size=4)
+
+    def make(d, c=cfg):
+        return Trainer(copy.deepcopy(c), tmp_path / d, val_batches=[])
+
+    a = make("a")
+    for _ in range(2):
+        a.train_step()
+    ck = a.save()
+    ref = [a.train_step()["loss/total"] for _ in range(3)]
+    b = make("b")
+    b.load(ck)
+    assert b._skip > 0 or b.epoch > 0
+    assert [b.train_step()["loss/total"] for _ in range(3)] == ref
+    bad = copy.deepcopy(cfg)
+    bad["train"]["seed"] = 5
+    with pytest.raises(ValueError, match="seed"):
+        make("c", bad).load(ck)
