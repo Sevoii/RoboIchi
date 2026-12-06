@@ -89,3 +89,7 @@ Mortal-hard labels (Mortal Q on a sample of decisions -> `extra_weights`), Q-hea
 
 ## Progress
 - 2026-12-06: plan v1 written. Coder: Codex Sol (herdr), reviewer: Haiku subagent.
+- 2026-12-06: D1-D5 done (Codex Sol). Full scan: 2,310,820 games kept, 0 tokenizer errors, 4/9.2M player seqs > 2048.
+  Loader 3.45M tokens/s (8 workers). Haiku review: approve with fixes (shanten pruning verified exact on 23k cases);
+  fixes applied by coordinator (full shard shuffle, batch shuffle, relative DATA_ROOT, docs). Merged to master.
+  Open: weight-2 covers 60% of decisions (NEAR_TENPAI/CALL broad) — revisit after first pretraining evals.
