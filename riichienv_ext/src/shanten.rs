@@ -157,20 +157,89 @@ pub fn shanten(counts: &Counts, n_melds: usize) -> i32 {
     s
 }
 
-/// Tile types completing a tenpai hand of `3n+1` concealed tiles (bit i of the result = type i).
-/// Returns 0 if the hand is not tenpai.
+fn sets_ok(c: &mut Counts, mut i: usize) -> bool {
+    while i < 34 && c[i] == 0 {
+        i += 1;
+    }
+    if i >= 34 {
+        return true;
+    }
+    if c[i] >= 3 {
+        c[i] -= 3;
+        let ok = sets_ok(c, i);
+        c[i] += 3;
+        if ok {
+            return true;
+        }
+    }
+    if is_suit(i) && i % 9 < 7 && c[i + 1] > 0 && c[i + 2] > 0 {
+        c[i] -= 1;
+        c[i + 1] -= 1;
+        c[i + 2] -= 1;
+        let ok = sets_ok(c, i);
+        c[i] += 1;
+        c[i + 1] += 1;
+        c[i + 2] += 1;
+        return ok;
+    }
+    false
+}
+
+/// Is `counts` (3n+2 concealed tiles, `n_melds` melds outside) a complete hand?
+pub fn is_complete(counts: &Counts, n_melds: usize) -> bool {
+    let mut c = *counts;
+    let total: u32 = c.iter().map(|&x| x as u32).sum();
+    if total != 14 - 3 * n_melds as u32 {
+        return false;
+    }
+    for i in 0..34 {
+        if c[i] >= 2 {
+            c[i] -= 2;
+            let ok = sets_ok(&mut c, 0);
+            c[i] += 2;
+            if ok {
+                return true;
+            }
+        }
+    }
+    if n_melds == 0 {
+        if c.iter().filter(|&&x| x == 2).count() == 7 {
+            return true;
+        }
+        if ORPHANS.iter().all(|&i| c[i] >= 1) && ORPHANS.iter().any(|&i| c[i] >= 2) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tile types completing a tenpai hand of `3n+1` concealed tiles (bit i of the result = type i); types already
+/// held four times are excluded. Returns 0 if the hand is not tenpai.
 pub fn waits(counts: &Counts, n_melds: usize) -> u64 {
     let mut c = *counts;
-    let mut out = 0u64;
-    if shanten(&c, n_melds) != 0 {
+    let total: u32 = c.iter().map(|&x| x as u32).sum();
+    if total != 13 - 3 * n_melds as u32 {
         return 0;
     }
+    let orphan_kinds = ORPHANS.iter().filter(|&&i| c[i] >= 1).count();
+    let mut out = 0u64;
     for t in 0..34 {
         if c[t] >= 4 {
             continue;
         }
+        // only types near existing tiles (or orphans, for kokushi) can complete a hand
+        let near = if is_suit(t) {
+            let lo = t - t % 9;
+            let hi = lo + 8;
+            (t.saturating_sub(2).max(lo)..=(t + 2).min(hi)).any(|u| c[u] > 0)
+        } else {
+            c[t] > 0
+        };
+        if !(near || orphan_kinds >= 12 && ORPHANS.contains(&t)) {
+            continue;
+        }
         c[t] += 1;
-        if shanten(&c, n_melds) == -1 {
+        if is_complete(&c, n_melds) {
             out |= 1 << t;
         }
         c[t] -= 1;

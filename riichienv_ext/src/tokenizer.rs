@@ -8,6 +8,8 @@
 //!
 //! See the README for the token layout; the constants in [`kind`], [`flag`], [`sub`] are the wire values.
 
+#![allow(clippy::needless_range_loop, clippy::collapsible_if, clippy::collapsible_else_if)]
+
 use crate::codec::tile37_type;
 use crate::events::*;
 use crate::shanten;
@@ -296,7 +298,7 @@ fn sorted4(tiles: &[u8]) -> [u8; 4] {
 
 #[inline]
 fn is_yaochu(ty: u8) -> bool {
-    ty >= 27 || ty % 9 == 0 || ty % 9 == 8
+    ty >= 27 || ty.is_multiple_of(9) || ty % 9 == 8
 }
 
 /// Dora tile type of an indicator (Tile37 id, red fives allowed).
@@ -470,6 +472,11 @@ struct Round {
     kan_ctx: Option<u8>, // winning tile of a pending robbable kan
     dora: Vec<u8>,
     ron_choices: u8,
+    ron_legal: u8,
+    /// the last discard was a riichi declaration
+    last_discard_riichi: bool,
+    /// our own pass on a window where a ron was legal: (token index, decision index)
+    win_pass: Option<(usize, usize)>,
     pending_draw: [Option<PendingDraw>; 4],
     outcomes: Vec<OutcomeRec>,
     dec_start: usize,
@@ -678,6 +685,16 @@ impl Tokenizer {
         let idx = self.n_events;
         self.n_events += 1;
         let ty = ev.ty;
+        let needs_actor = matches!(
+            ty,
+            EV_TSUMO | EV_DAHAI | EV_CHI | EV_PON | EV_DAIMINKAN | EV_KAKAN | EV_ANKAN | EV_REACH | EV_REACH_ACCEPTED | EV_HORA
+        );
+        if needs_actor && ev.actor > 3 {
+            return err(format!("event {idx}: bad actor {}", ev.actor));
+        }
+        if matches!(ty, EV_CHI | EV_PON | EV_DAIMINKAN | EV_HORA) && ev.target > 3 {
+            return err(format!("event {idx}: bad target {}", ev.target));
+        }
         if ty != EV_START_GAME && !self.started {
             return err("first event must be start_game");
         }
@@ -862,6 +879,9 @@ impl Tokenizer {
         self.r.n_discards += 1;
         self.r.last_discard = Some((a, ev.pai));
         self.r.ron_choices = 0;
+        self.r.ron_legal = 0;
+        self.r.last_discard_riichi = riichi;
+        self.r.win_pass = None;
         let last_tile = self.tiles_left() == 0;
         if self.me() == Some(a) {
             // our own discard: confirm / patch the ACT_DISCARD of the decision (or synthesize it)
@@ -1062,7 +1082,8 @@ impl Tokenizer {
         match self.pending.take() {
             Some(p) if Some(p.kind) == want => {
                 let t = &mut self.toks[p.tok];
-                t.tile = tile;
+                // ACT_KAN_SELECT carries the de-aka type (the policy target); the exact tiles are in `meld`
+                t.tile = if p.kind == PKind::KanSelect { tile37_type(tile) } else { tile };
                 t.meld = meld_tiles;
                 t.hand = hand;
                 if p.kind == PKind::KanSelect {
@@ -1082,7 +1103,7 @@ impl Tokenizer {
                     self.emit_inround(Token::new(kind::ACT_KAN));
                 }
                 let mut t = Token::new(k);
-                t.tile = tile;
+                t.tile = if k == kind::ACT_KAN_SELECT { tile37_type(tile) } else { tile };
                 t.meld = meld_tiles;
                 t.sub = s;
                 self.emit_inround(t);
@@ -1194,8 +1215,11 @@ impl Tokenizer {
         } else if r.last_core_ty == EV_DAHAI {
             let kan_players = r.kans.iter().filter(|&&k| k > 0).count();
             let n_kans: u32 = r.kans.iter().map(|&k| k as u32).sum();
-            if r.ron_choices.count_ones() == 3 {
+            if r.ron_choices.count_ones() == 3 || r.ron_legal.count_ones() == 3 {
                 (sub::O_SANCHAHOU, NONE)
+            } else if r.last_discard_riichi && r.n_riichi == 3 {
+                // the 4th riichi declaration (no reach_accepted row is logged for it)
+                (sub::O_SUUCHA, NONE)
             } else if r.n_discards == 4
                 && !r.any_call
                 && r.first_discards[0] >= 27
@@ -1213,12 +1237,20 @@ impl Tokenizer {
                     r.draws, r.n_discards, r.kans
                 ));
             }
-        } else if r.last_ty == EV_REACH_ACCEPTED && self.tiles_left() == 0 {
-            (sub::O_EXHAUSTIVE, NONE)
         } else {
             return err(format!("unclassifiable ryukyoku after event type {}", r.last_ty));
         };
         let mut sub_k = sub_k;
+        if sub_k == sub::O_SANCHAHOU {
+            // The shard labels the three ron-capable seats' choice as `pass` (the log has no hora rows), but an
+            // abort with three legal rons means all three declared ron: rewrite our own pass accordingly.
+            if let Some((tok, dec)) = self.r.win_pass.take() {
+                self.toks[tok].kind = kind::ACT_AGARI;
+                if dec != usize::MAX {
+                    self.decs[dec].target = 43;
+                }
+            }
+        }
         let mut nagashi = 0u8;
         let mut tenpai = 0u8;
         if sub_k == sub::O_EXHAUSTIVE {
@@ -1259,7 +1291,9 @@ impl Tokenizer {
             }
         }
         self.emit_round_end(t, &o.deltas);
-        for s in 0..4 {
+        // tenpai reveals in view order (relative seats), so that a game tokenizes identically up to rotation
+        for i in 0..4 {
+            let s = self.abs_of(i);
             if tenpai >> s & 1 == 1 {
                 self.reveals.push(RevealJob { seat: s as u8, hand: self.r.hands[s], winner: false, ura: [NONE; 5] });
             }
@@ -1367,8 +1401,13 @@ impl Tokenizer {
         if a.seat > 3 {
             return err("bad seat");
         }
-        if a.action == 43 && !a.kan_select && self.r.last_core_ty != EV_TSUMO {
-            self.r.ron_choices |= 1 << a.seat;
+        if !a.kan_select && self.r.last_core_ty != EV_TSUMO {
+            if a.action == 43 {
+                self.r.ron_choices |= 1 << a.seat;
+            }
+            if a.mask.is_some_and(|m| m >> 43 & 1 == 1) {
+                self.r.ron_legal |= 1 << a.seat;
+            }
         }
         let Some(me) = self.me() else { return Ok(()) };
         if a.seat != me {
@@ -1379,9 +1418,12 @@ impl Tokenizer {
         }
         // pending flush of buffered opponent draws never matters here (no decision falls in such a window)
         let pos = self.toks.len() - 1;
-        if let Some(mask) = a.mask {
+        let dec_idx = if let Some(mask) = a.mask {
             self.record_decision(a, mask, pos);
-        }
+            self.decs.len() - 1
+        } else {
+            usize::MAX
+        };
         self.n_dec_seen += 1;
         let chankan = self.r.kan_ctx.is_some();
         let hand_now = self.r.hands[me as usize];
@@ -1392,7 +1434,7 @@ impl Tokenizer {
             // kan-select: the concrete kan
             let (call, tile, meld) = self.derive_kan(me, act, a.consumed)?;
             t = Token::new(kind::ACT_KAN_SELECT);
-            t.tile = tile;
+            t.tile = tile37_type(tile);
             t.meld = meld;
             t.sub = call;
             pk = Some(PKind::KanSelect);
@@ -1457,6 +1499,9 @@ impl Tokenizer {
         let hand_override = if t.kind == kind::ACT_DISCARD { Some(t.hand) } else { None };
         let ptile = t.tile;
         let tok = self.emit_inround(t);
+        if act == 45 && !a.kan_select && a.mask.is_some_and(|m| m >> 43 & 1 == 1) && self.r.last_core_ty == EV_DAHAI {
+            self.r.win_pass = Some((tok, dec_idx));
+        }
         if let Some(h) = hand_override {
             self.toks[tok].hand = h;
         }
@@ -1606,6 +1651,8 @@ const _: [bool; 4] = ALL_FALSE;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::EventEncoder;
+    use serde_json::{json, Value};
 
     #[test]
     fn f16_roundtrip_values() {
@@ -1620,6 +1667,20 @@ mod tests {
     }
 
     #[test]
+    fn f16_all_bit_patterns_roundtrip() {
+        for h in 0..=u16::MAX {
+            let exp = (h >> 10) & 0x1F;
+            if exp == 0x1F {
+                continue; // inf / nan
+            }
+            assert_eq!(f16_bits(f16_to_f32(h)), h, "{h:#06x}");
+        }
+        // round to nearest even between two halves
+        assert_eq!(f16_bits(f16_to_f32(0x3C00) + (f16_to_f32(0x3C01) - f16_to_f32(0x3C00)) / 2.0), 0x3C00);
+        assert_eq!(f16_bits(f16_to_f32(0x3C01) + (f16_to_f32(0x3C02) - f16_to_f32(0x3C01)) / 2.0), 0x3C02);
+    }
+
+    #[test]
     fn dora_successors() {
         assert_eq!(dora_of(8), 0); // 9m -> 1m
         assert_eq!(dora_of(34), 5); // red 5m -> 6m
@@ -1628,5 +1689,91 @@ mod tests {
         assert_eq!(dora_of(31), 32);
         assert_eq!(dora_of(22), 23);
         assert_eq!(dora_of(36), 23);
+    }
+
+    fn hand13(t: &str) -> Vec<String> {
+        vec![t.to_string(); 13]
+    }
+
+    fn run(events: &[Value], cfg: Config) -> Result<Tokenizer, TokError> {
+        let mut enc = EventEncoder::new(None);
+        let mut tk = Tokenizer::new(cfg);
+        for e in events {
+            enc.clear();
+            enc.push(e).map_err(|e| TokError(e.0))?;
+            let t = &enc.table;
+            let aux = if let Some(k) = t.kyoku.first() {
+                Aux::Kyoku(k)
+            } else if let Some(o) = t.outcome.first() {
+                Aux::Outcome(o)
+            } else {
+                Aux::None
+            };
+            tk.push_event(&t.events[0], aux)?;
+        }
+        Ok(tk)
+    }
+
+    fn start(tehais: [Vec<String>; 4]) -> Vec<Value> {
+        vec![
+            json!({"type":"start_game"}),
+            json!({"type":"start_kyoku","bakaze":"E","dora_marker":"5m","kyoku":1,"honba":0,"kyotaku":0,"oya":0,
+                   "scores":[25000,25000,25000,25000],"tehais":tehais}),
+        ]
+    }
+
+    #[test]
+    fn opponent_draw_discard_is_merged_and_riichi_flag_set() {
+        let mut ev = start([hand13("1m"), hand13("2m"), hand13("3m"), hand13("4m")]);
+        ev.push(json!({"type":"tsumo","actor":0,"pai":"1m"}));
+        ev.push(json!({"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}));
+        ev.push(json!({"type":"tsumo","actor":1,"pai":"9s"}));
+        ev.push(json!({"type":"reach","actor":1}));
+        ev.push(json!({"type":"dahai","actor":1,"pai":"2m","tsumogiri":false}));
+        ev.push(json!({"type":"reach_accepted","actor":1}));
+        let tk = run(&ev, Config::player(0)).unwrap();
+        let kinds: Vec<u8> = tk.toks.iter().map(|t| t.kind).collect();
+        use kind::*;
+        assert_eq!(kinds, vec![GAME_START, ROUND_START, SELF_DRAW, ACT_DISCARD, OPP_TURN, RIICHI_ACCEPTED]);
+        let t = &tk.toks[4];
+        assert_eq!((t.actor, t.tile, t.tile2, t.flags), (1, 1, NONE, flag::RIICHI));
+        // the omniscient view shows the drawn tile and merges all four seats
+        let om = run(&ev, Config::omni()).unwrap();
+        let om_turn = om.toks.iter().find(|t| t.kind == kind::OPP_TURN && t.actor == 1).unwrap();
+        assert_eq!(om_turn.tile2, 26); // the drawn 9s
+    }
+
+    #[test]
+    fn hand_inconsistency_is_an_error_for_visible_seats_only() {
+        let mut ev = start([hand13("1m"), hand13("2m"), hand13("3m"), hand13("4m")]);
+        ev.push(json!({"type":"tsumo","actor":0,"pai":"1m"}));
+        ev.push(json!({"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}));
+        ev.push(json!({"type":"tsumo","actor":1,"pai":"9s"}));
+        ev.push(json!({"type":"dahai","actor":1,"pai":"7p","tsumogiri":false})); // seat 1 does not hold 7p
+        assert!(run(&ev, Config::omni()).is_err());
+        assert!(run(&ev, Config::player(0)).is_ok()); // seat 0 cannot see seat 1's hand
+        assert!(run(&ev, Config::player(1)).is_err());
+    }
+
+    #[test]
+    fn unclassifiable_ryukyoku_errors() {
+        let mut ev = start([hand13("1m"), hand13("2m"), hand13("3m"), hand13("4m")]);
+        ev.push(json!({"type":"tsumo","actor":0,"pai":"1m"}));
+        ev.push(json!({"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}));
+        ev.push(json!({"type":"ryukyoku","deltas":[0,0,0,0]}));
+        let e = run(&ev, Config::omni()).err().unwrap();
+        assert!(e.0.contains("unclassifiable"), "{e}");
+    }
+
+    #[test]
+    fn kyuushu_is_derived_from_the_preceding_tsumo() {
+        let mut ev = start([hand13("1m"), hand13("2m"), hand13("3m"), hand13("4m")]);
+        ev.push(json!({"type":"tsumo","actor":0,"pai":"1m"}));
+        ev.push(json!({"type":"ryukyoku","deltas":[0,0,0,0]}));
+        ev.push(json!({"type":"end_kyoku"}));
+        let tk = run(&ev, Config::player(2)).unwrap();
+        let re = tk.toks.iter().find(|t| t.kind == kind::ROUND_END).unwrap();
+        assert_eq!((re.sub, re.actor), (sub::O_KYUUSHU, 2)); // seat 0 seen from seat 2 = relative 2
+        assert_eq!(tk.toks[tk.toks.len() - 2].kind, kind::OPP_DRAW);
     }
 }

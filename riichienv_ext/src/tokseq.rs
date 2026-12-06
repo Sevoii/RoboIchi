@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Batch driver, output arrays, truncation framing and suit-swap augmentation for [`crate::tokenizer`].
 
+#![allow(clippy::needless_range_loop, clippy::collapsible_if, clippy::collapsible_else_if)]
+
 use crate::events::*;
 use crate::tokenizer::*;
 
