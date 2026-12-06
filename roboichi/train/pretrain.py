@@ -1,0 +1,422 @@
+# SPDX-License-Identifier: Apache-2.0
+"""M5: supervised pretraining loop.
+
+    python -m roboichi.train.pretrain --config configs/proxy.toml [--set train.max_steps=100] [--resume]
+
+Config = TOML file merged over DEFAULTS, then ``--set a.b=value`` overrides (values parsed as JSON, else string).
+Run directory ``<runs_dir>/<name>/``: config.json, metrics.jsonl, ckpt_<step>.pt, best.pt.
+"""
+
+import argparse
+import copy
+import json
+import math
+import os
+import random
+import re
+import time
+import tomllib
+from itertools import islice
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from roboichi.data.index import DATA_ROOT
+from roboichi.data.pretrain import PretrainDataset, make_loader
+from roboichi.model import MahjongModel, preset
+from roboichi.model.loss import LossConfig, pretrain_loss
+
+
+def repo_root():
+    """Main checkout root even from a git worktree (where `.git` is a file pointing into the main repo)."""
+    here = Path(__file__).resolve().parents[2]
+    git = here / ".git"
+    if git.is_file():
+        target = Path(git.read_text().split("gitdir:", 1)[1].strip())
+        return target.parents[2]
+    return here
+
+
+def default_data_root():
+    env = os.environ.get("ROBOICHI_DATA_ROOT")
+    if env:
+        return Path(env)
+    return DATA_ROOT if (DATA_ROOT / "index").exists() else repo_root() / "data"
+
+
+DEFAULTS = {
+    "name": "run",
+    "runs_dir": "",  # "" -> <main repo>/runs
+    "model": {"preset": "proxy"},  # + any ModelConfig field overrides
+    "loss": {},                    # LossConfig overrides
+    "data": {"index_path": "", "tokens_per_batch": 32768, "num_workers": 4, "seat": "random", "max_len": 2048,
+             "history_dropout": 0.15, "suit_perm": "random", "pad_to_multiple": 64, "bucket_size": 128,
+             "eval_batches": 16, "eval_workers": 0, "train_split": "train", "val_split": "val"},
+    "optim": {"lr_adamw": 1e-3, "lr_muon": 1e-3, "wd_adamw": 0.01, "wd_muon": 0.01, "betas": [0.9, 0.95],
+              "muon_momentum": 0.95, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
+              "min_lr_ratio": 0.1, "decay_frac": 0.2},
+    "train": {"max_steps": 1000, "tokens_per_step": 131072, "eval_every": 500, "ckpt_every": 500, "keep_last": 3,
+              "log_every": 10, "amp": "auto", "compile": False, "device": "auto", "seed": 0, "max_minutes": 0.0},
+}
+
+
+def parse_overrides(pairs):
+    d = {}
+    for p in pairs:
+        key, _, val = p.partition("=")
+        try:
+            val = json.loads(val)
+        except json.JSONDecodeError:
+            pass
+        node = d
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = val
+    return d
+
+
+def load_config(path=None, overrides=()):
+    cfg = copy.deepcopy(DEFAULTS)
+    if path:
+        with open(path, "rb") as f:
+            cfg = merge_loose(cfg, tomllib.load(f))
+    return merge_loose(cfg, parse_overrides(overrides))
+
+
+def merge_loose(base, over):
+    """Like merge, but `model` / `loss` sections accept any key (validated when the dataclasses are built)."""
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if k not in out:
+            raise KeyError(f"unknown config key {k}")
+        if isinstance(v, dict) and isinstance(out[k], dict):
+            if k in ("model", "loss"):
+                out[k].update(v)
+            else:
+                for kk, vv in v.items():
+                    if kk not in out[k]:
+                        raise KeyError(f"unknown config key {k}.{kk}")
+                    out[k][kk] = vv
+        else:
+            out[k] = v
+    return out
+
+
+def lr_scale(step, o, total):
+    """Warmup then cosine (or WSD: stable, then linear decay over the last decay_frac) to min_lr_ratio."""
+    if step < o["warmup_steps"]:
+        return (step + 1) / max(1, o["warmup_steps"])
+    t = min(1.0, (step - o["warmup_steps"]) / max(1, total - o["warmup_steps"]))
+    lo = o["min_lr_ratio"]
+    if o["schedule"] == "cosine":
+        return lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * t))
+    if o["schedule"] == "wsd":
+        d = 1 - o["decay_frac"]
+        return 1.0 if t < d else lo + (1 - lo) * (1 - (t - d) / max(1e-9, o["decay_frac"]))
+    raise ValueError(f"unknown schedule {o['schedule']}")
+
+
+def build_optimizers(model, o):
+    muon, adam_decay, adam_nodecay = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        in_block = name.startswith(("backbone.prelude", "backbone.core", "backbone.coda"))
+        if in_block and p.ndim == 2:
+            muon.append(p)            # attention / FFN / expert / router matrices
+        elif p.ndim >= 2 and not name.startswith(("embed.cat", "embed.tile")):
+            adam_decay.append(p)      # heads, embedding-side MLPs
+        else:
+            adam_nodecay.append(p)    # embeddings, norms, biases, loop/meld-slot params
+    opts = {}
+    if muon:
+        opts["muon"] = torch.optim.Muon(muon, lr=o["lr_muon"], weight_decay=o["wd_muon"],
+                                        momentum=o["muon_momentum"], adjust_lr_fn="match_rms_adamw")
+    opts["adamw"] = torch.optim.AdamW(
+        [{"params": adam_decay, "weight_decay": o["wd_adamw"]}, {"params": adam_nodecay, "weight_decay": 0.0}],
+        lr=o["lr_adamw"], betas=tuple(o["betas"]))
+    return opts
+
+
+def to_device(batch, device):
+    return {k: to_device(v, device) if isinstance(v, dict) else v.to(device, non_blocking=True)
+            for k, v in batch.items()}
+
+
+def rng_state():
+    return {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "numpy": np.random.get_state(), "python": random.getstate()}
+
+
+def set_rng_state(s):
+    torch.set_rng_state(s["torch"])
+    if s["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(s["cuda"])
+    np.random.set_state(s["numpy"])
+    random.setstate(s["python"])
+
+
+def atomic_save(obj, path):
+    tmp = Path(str(path) + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+class Trainer:
+    def __init__(self, cfg, run_dir, train_factory=None, val_batches=None, device=None):
+        """train_factory(epoch) -> iterator of CPU micro-batches; val_batches: list of CPU batches.
+        Both default to the real loaders (built lazily from cfg)."""
+        self.cfg, self.run_dir = cfg, Path(run_dir)
+        t, o = cfg["train"], cfg["optim"]
+        self.device = torch.device(device or (("cuda" if torch.cuda.is_available() else "cpu")
+                                              if t["device"] == "auto" else t["device"]))
+        torch.manual_seed(t["seed"])
+        np.random.seed(t["seed"])
+        random.seed(t["seed"])
+        mcfg = dict(cfg["model"])
+        self.mcfg = preset(mcfg.pop("preset"), **mcfg)
+        self.model = MahjongModel(self.mcfg).to(self.device)
+        self.fwd = torch.compile(self.model) if t["compile"] else self.model
+        self.lcfg = LossConfig(**cfg["loss"])
+        self.opts = build_optimizers(self.model, o)
+        sched = lambda s: lr_scale(s, o, t["max_steps"])  # noqa: E731
+        self.scheds = {k: torch.optim.lr_scheduler.LambdaLR(v, sched) for k, v in self.opts.items()}
+        amp = t["amp"]
+        cuda = self.device.type == "cuda"
+        if amp == "auto":
+            amp = ("bf16" if torch.cuda.is_bf16_supported() else "fp16") if cuda else "none"
+        self.amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "none": None}[amp]
+        self.scaler = torch.amp.GradScaler("cuda", enabled=amp == "fp16" and cuda)
+        d = cfg["data"]
+        self.accum = max(1, round(t["tokens_per_step"] / d["tokens_per_batch"]))
+        self.step = self.epoch = self.batch_in_epoch = 0
+        self.best_val = float("inf")
+        self._skip = 0
+        self.train_factory = train_factory
+        self._val = val_batches
+        self.stream = None
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_path = self.run_dir / "metrics.jsonl"
+        self.tb = None
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            self.tb = SummaryWriter(str(self.run_dir / "tb"))
+        except Exception:
+            pass
+
+    # ---- data -----------------------------------------------------------------------------------------------
+    def _index_path(self):
+        p = self.cfg["data"]["index_path"]
+        return Path(p) if p else default_data_root() / "index" / "games.npz"
+
+    def _default_train_factory(self, epoch):
+        d = self.cfg["data"]
+        ds = PretrainDataset(self._index_path(), d["train_split"], seat=d["seat"], suit_perm=d["suit_perm"],
+                             history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
+                             epoch=epoch)
+        return iter(make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
+                                pin_memory=self.device.type == "cuda"))
+
+    def val_batches(self):
+        if self._val is None:
+            d = self.cfg["data"]
+            ds = PretrainDataset(self._index_path(), d["val_split"], seat="random", max_len=d["max_len"], seed=0)
+            loader = make_loader(ds, d["tokens_per_batch"], d["eval_workers"], d["pad_to_multiple"],
+                                 d["bucket_size"], pin_memory=False)
+            self._val = list(islice(iter(loader), d["eval_batches"]))
+        return self._val
+
+    def _micro_batches(self):
+        factory = self.train_factory or self._default_train_factory
+        while True:
+            it = iter(factory(self.epoch))
+            for _ in range(self._skip):  # resume: fast-forward within the epoch (deterministic stream)
+                next(it)
+            self.batch_in_epoch, self._skip = self._skip, 0
+            for b in it:
+                self.batch_in_epoch += 1
+                yield b
+            self.epoch += 1
+            self.batch_in_epoch = 0
+
+    # ---- steps ----------------------------------------------------------------------------------------------
+    def _autocast(self):
+        return torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None)
+
+    def train_step(self):
+        self.model.train()
+        if self.stream is None:
+            self.stream = self._micro_batches()
+        for opt in self.opts.values():
+            opt.zero_grad(set_to_none=True)
+        acc, tokens, padded = {}, 0, 0
+        t0 = time.time()
+        for _ in range(self.accum):
+            b = next(self.stream)
+            tokens += int(b["attention_mask"].sum())
+            padded += b["attention_mask"].numel()
+            b = to_device(b, self.device)
+            with self._autocast():
+                out = self.fwd(b)
+                loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl)
+            self.scaler.scale(loss / self.accum).backward()
+            terms["total"] = loss.detach()
+            for k, v in terms.items():
+                acc[k] = acc.get(k, 0.0) + float(v) / self.accum
+        for opt in self.opts.values():
+            self.scaler.unscale_(opt)
+        gn = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"]))
+        if math.isfinite(gn):
+            for opt in self.opts.values():
+                self.scaler.step(opt)
+        self.scaler.update()
+        for s in self.scheds.values():
+            s.step()
+        self.step += 1
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        dt = time.time() - t0
+        rec = {"step": self.step, "epoch": self.epoch, **{f"loss/{k}": v for k, v in acc.items()},
+               "grad_norm": gn, "lr_adamw": self.opts["adamw"].param_groups[0]["lr"],
+               "tokens": tokens, "tokens_per_s": tokens / dt, "padded_tokens_per_s": padded / dt, "step_s": dt}
+        if self.device.type == "cuda":
+            rec["mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+        return rec
+
+    @torch.no_grad()
+    def evaluate(self):
+        self.model.eval()
+        n_cls = 7
+        S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0,
+             "wt_n": np.zeros(3), "wt_c": np.zeros(3), "bit_n": np.zeros(n_cls), "bit_c": np.zeros(n_cls)}
+        terms_sum, usage, nb = {}, 0.0, 0
+        for cpu in self.val_batches():
+            b = to_device(cpu, self.device)
+            with self._autocast():
+                out = self.fwd(b)
+                _, terms, ex = pretrain_loss(out, b, self.lcfg, self.model.heads.hl)
+            w, ce, ok = b["dec_weight"].float(), ex["ce"].float(), ex["correct"].float()
+            S["nll"] += float((w * ce).sum()); S["w"] += float(w.sum()); S["acc_w"] += float((w * ok).sum())
+            S["n"] += len(w); S["correct"] += float(ok.sum())
+            ks = b["dec_kan_select"]
+            S["kan_n"] += int(ks.sum()); S["kan_c"] += float(ok[ks].sum())
+            wi = (w.round().long()).clamp(0, 2)
+            for i in range(3):
+                S["wt_n"][i] += int((wi == i).sum()); S["wt_c"][i] += float(ok[wi == i].sum())
+            cls = b["dec_class"].long()
+            for i in range(n_cls):
+                m = ((cls >> i) & 1).bool()
+                S["bit_n"][i] += int(m.sum()); S["bit_c"][i] += float(ok[m].sum())
+            for k, v in terms.items():
+                terms_sum[k] = terms_sum.get(k, 0.0) + float(v)
+            usage = usage + out["usage"].float().cpu().numpy()
+            nb += 1
+        div = lambda a, b: float(a / b) if b else float("nan")  # noqa: E731
+        names = ["forced", "all_last", "call", "riichi", "push_fold", "near_tenpai", "extra"]
+        rec = {"val/policy_nll": div(S["nll"], S["w"]), "val/acc_weighted": div(S["acc_w"], S["w"]),
+               "val/acc": div(S["correct"], S["n"]), "val/kan_select_acc": div(S["kan_c"], S["kan_n"]),
+               "val/n_decisions": S["n"]}
+        for i in range(3):
+            rec[f"val/acc_w{i}"] = div(S["wt_c"][i], S["wt_n"][i])
+        for i, nme in enumerate(names):
+            rec[f"val/acc_{nme}"] = div(S["bit_c"][i], S["bit_n"][i])
+        for k, v in terms_sum.items():
+            rec[f"val/{k}"] = v / max(nb, 1)
+        rec["val/expert_usage"] = (usage / max(nb, 1)).round(4).tolist()
+        self.model.train()
+        return rec
+
+    # ---- checkpointing --------------------------------------------------------------------------------------
+    def state(self):
+        return {"model": self.model.state_dict(), "opts": {k: v.state_dict() for k, v in self.opts.items()},
+                "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
+                "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
+                "best_val": self.best_val, "rng": rng_state(), "config": self.cfg}
+
+    def save(self, best=False):
+        path = self.run_dir / f"ckpt_{self.step:08d}.pt"
+        atomic_save(self.state(), path)
+        if best:
+            atomic_save(self.state(), self.run_dir / "best.pt")
+        ckpts = sorted(self.run_dir.glob("ckpt_*.pt"))
+        for old in ckpts[:-self.cfg["train"]["keep_last"]]:
+            old.unlink()
+        return path
+
+    def latest(self):
+        ckpts = sorted(self.run_dir.glob("ckpt_*.pt"))
+        return ckpts[-1] if ckpts else None
+
+    def load(self, path):
+        s = torch.load(path, map_location="cpu", weights_only=False)
+        self.model.load_state_dict(s["model"])
+        for k, v in self.opts.items():
+            v.load_state_dict(s["opts"][k])
+        for k, v in self.scheds.items():
+            v.load_state_dict(s["scheds"][k])
+        self.scaler.load_state_dict(s["scaler"])
+        self.step, self.epoch, self.best_val = s["step"], s["epoch"], s["best_val"]
+        self._skip = s["batch_in_epoch"]
+        self.stream = None
+        set_rng_state(s["rng"])
+
+    # ---- loop -----------------------------------------------------------------------------------------------
+    def log(self, rec):
+        with open(self.metrics_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        if self.tb is not None:
+            for k, v in rec.items():
+                if isinstance(v, (int, float)) and k != "step":
+                    self.tb.add_scalar(k, v, rec["step"])
+
+    def run(self):
+        t, start = self.cfg["train"], time.time()
+        total, active = self.model.count_params()
+        print(f"model {self.mcfg}\nparams total={total/1e6:.1f}M active/token={active/1e6:.1f}M "
+              f"accum={self.accum} device={self.device} amp={self.amp_dtype}", flush=True)
+        while self.step < t["max_steps"]:
+            rec = self.train_step()
+            if self.step % t["log_every"] == 0 or self.step == 1:
+                self.log(rec)
+                print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f} "
+                      f"gn {rec['grad_norm']:.2f} {rec['tokens_per_s']/1e3:.1f}k tok/s", flush=True)
+            last = self.step >= t["max_steps"] or (t["max_minutes"] and time.time() - start > 60 * t["max_minutes"])
+            best = False
+            if self.step % t["eval_every"] == 0 or last:
+                ev = {"step": self.step, **self.evaluate()}
+                self.log(ev)
+                print(f"  eval step {self.step} nll {ev['val/policy_nll']:.4f} acc_w {ev['val/acc_weighted']:.4f}", flush=True)
+                if ev["val/policy_nll"] < self.best_val:
+                    self.best_val, best = ev["val/policy_nll"], True
+            if self.step % t["ckpt_every"] == 0 or last or best:
+                self.save(best=best)
+            if last:
+                break
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", type=Path)
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    ap.add_argument("--name")
+    ap.add_argument("--resume", action="store_true")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config, a.set)
+    if a.name:
+        cfg["name"] = a.name
+    runs = Path(cfg["runs_dir"]) if cfg["runs_dir"] else repo_root() / "runs"
+    run_dir = runs / re.sub(r"[^\w.-]", "_", cfg["name"])
+    tr = Trainer(cfg, run_dir)
+    (run_dir / "config.json").write_text(json.dumps(cfg, indent=1))
+    if a.config:
+        (run_dir / "config.toml").write_bytes(Path(a.config).read_bytes())
+    if a.resume and (ck := tr.latest()):
+        print("resuming from", ck, flush=True)
+        tr.load(ck)
+    tr.run()
+
+
+if __name__ == "__main__":
+    main()

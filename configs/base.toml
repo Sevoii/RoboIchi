@@ -1,0 +1,18 @@
+name = "base"
+
+[model]
+preset = "base"
+
+[data]
+tokens_per_batch = 16384
+num_workers = 6
+
+[optim]
+lr_adamw = 5e-4
+lr_muon = 5e-4
+
+[train]
+max_steps = 100000
+tokens_per_step = 262144
+eval_every = 1000
+ckpt_every = 1000
