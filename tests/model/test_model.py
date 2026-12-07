@@ -213,8 +213,8 @@ def test_checkpoint_roundtrip(tmp_path, small_batches):
     for k in range(5):  # keep_last pruning
         a.train_step()
         a.save()
-    assert len(list((tmp_path / "a").glob("ckpt_*.pt"))) == 2
-    assert not list((tmp_path / "a").glob("*.tmp"))
+    assert len(list((tmp_path / "a").glob("ckpt_*"))) == 2
+    assert not list((tmp_path / "a").glob("*.tmp")) and not list((tmp_path / "a").glob("*.old"))
 
 
 def test_accumulation_matches_combined_batch(samples):

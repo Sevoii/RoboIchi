@@ -18,7 +18,7 @@ Linux PyTorch ships Triton, so `torch.compile` (inductor) works. That gives +35%
 
 - **Python.** Python 3.12 venv at `~/RoboIchi/.venv`:
   - torch 2.10.0+cu130 (Triton 3.6), installed from the PyTorch cu130 index;
-  - numpy 2.2.5, maturin, pytest.
+  - numpy 2.2.5, maturin, pytest, safetensors (checkpoint format, see `docs/checkpoints.md`).
 - **Rust.** Installed user-level with rustup (minimal profile). Load it with `. ~/.cargo/env`. `sudo` needs a password, so nothing is installed system-wide.
 - **Tokenizer.**
   - Build it with `CARGO_BUILD_JOBS=4 nice -n 10 maturin develop --release -m riichienv_ext/Cargo.toml`.
