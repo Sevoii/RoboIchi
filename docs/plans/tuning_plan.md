@@ -102,3 +102,13 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
 - 2026-12-07: **decision (user): gate_b is the main architecture going forward.**
   - It has 32 experts at width/4, top-4, a `sigmoid_norm` gate and bias balancing (u 0.02), with the router on AdamW at wd 0 and w_z 1e-4. The shared expert stays full size.
   - Speed work and benchmarks now target gate_b only. moe_d and moe_e are dropped from comparisons.
+- 2026-12-07: user decisions.
+  - The run size is decided after the gate_b speed benchmarks.
+  - A short gate_b check on the base preset is approved.
+  - master was pushed.
+  - **The Mortal comparison is head-to-head play**, our model vs Mortal in our `riichienv_ext` VecEnv (RiichiEnv core), in duplicate format.
+    - This replaces the human-agreement replay as the primary benchmark.
+    - Branch `wp/arena`: an Apache `roboichi/arena/` (ModelAgent, multi-agent duplicate runner, stats) plus an AGPL `roboichi/agents/head_to_head.py` glue.
+    - libriichi gets built in WSL.
+  - **EMA of weights and label smoothing (over legal actions)** get one proxy test each on gate_b (branch `wp/emals`).
+  - Dropout and narrowing the decision weights are skipped for now.
