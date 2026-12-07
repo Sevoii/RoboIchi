@@ -699,3 +699,35 @@ def test_forced_and_reused_ids_ignore_selection_bias(space):
     assert torch.equal(ids1, forced) and torch.equal(ids2, forced)
     torch.testing.assert_close(out1, out2)
     torch.testing.assert_close(out2, _ref(m, x, forced), atol=1e-5, rtol=1e-5)
+
+
+# ---- dense fast path: n_experts=1, top-1, softmax == one dense SwiGLU (shared + expert 0) -------------------------------
+def test_single_expert_dense_fast_path():
+    m = _ffn(n_experts=1, moe_top_k=1, moe_gate="softmax")
+    x = torch.randn(2, 7, D, requires_grad=True)
+    valid = torch.ones(2, 7, dtype=torch.bool); valid[1, 5:] = False
+    out, ids, st = m(x, valid=valid)
+    flat = x.reshape(-1, D)
+    want = (m.shared(flat) + m.expert(0, flat)).view_as(out)
+    torch.testing.assert_close(out, want)
+    # the general routed path computes the same thing (gate = softmax over one logit = 1)
+    torch.testing.assert_close(out, _ref(m, x), atol=1e-5, rtol=1e-5)
+    assert ids.shape == (2, 7) and (ids == 0).all()
+    assert float(st[2]) == 12 and st[3].tolist() == [12.0] and float(st[0]) == 0 and float(st[1]) == 0
+    _, _, st2 = m(x, ids=ids, valid=valid)  # reuse pass: zero statistics
+    assert float(st2[2]) == 0
+    out.sum().backward()
+    assert m.router.weight.grad is None and m.experts_up.grad is not None and x.grad is not None
+
+
+
+def test_single_expert_trainer_step(small_batches, tmp_path):
+    from roboichi.train.pretrain import Trainer, load_config
+    cfg = load_config(None, ["model.preset=\"tiny\"", "train.device=\"cpu\"", "train.amp=\"none\"", "model.n_experts=1",
+                             "model.moe_top_k=1", "data.tokens_per_batch=1024", "train.tokens_per_step=1024",
+                             "optim.warmup_steps=2", "train.max_steps=5"])
+    t = Trainer(cfg, tmp_path / "d", train_factory=lambda e: iter(small_batches), val_batches=small_batches[:1])
+    rec = t.train_step()
+    assert rec["moe/share"] == [[1.0]] * len(t.model.backbone.core) and not rec["skipped"]
+    assert torch.isfinite(torch.tensor(rec["loss/total"]))
+    assert "val/policy_nll" in t.evaluate()

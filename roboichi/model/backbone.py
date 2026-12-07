@@ -242,6 +242,26 @@ class MoEFFN(nn.Module):
         r = self.router.weight
         r[e].copy_(r[src] + noise * r[src].std() * torch.randn_like(r[src]))
 
+    def _dense(self, flat, B, L, fresh, valid):
+        """Dense fast path (n_experts == 1, top-1, softmax gate): the gate is identically 1 and the router gets no
+        gradient, so out = shared(x) + route_scale * expert_0(x) -- one dense SwiGLU of width ffn_hidden split in two
+        halves. Skips routing, dispatch and the router (no z / balance loss); statistics report every valid token on
+        expert 0 the first time (zeros on reuse), like the routed path."""
+        routed = self.expert(0, flat)
+        if self.route_scale != 1.0:
+            routed = routed * self.route_scale
+        out = self.shared(flat) + routed
+        z0 = flat.new_zeros((), dtype=torch.float32)
+        one = torch.ones(1, device=flat.device)
+        vb = torch.ones(flat.shape[0], dtype=torch.bool, device=flat.device) if valid is None else valid.reshape(-1).bool()
+        n = vb.sum().float()
+        if fresh:
+            stats = (z0, z0, n, n * one, n * one, z0, flat.shape[0] * one, n, n)
+        else:
+            stats = (z0, z0, z0, 0 * one, 0 * one, z0, 0 * one, z0, z0)
+        ids = torch.zeros(B, L, dtype=torch.long, device=flat.device)
+        return out.view(B, L, -1), ids, stats
+
     def forward(self, x, ids=None, valid=None):
         """Returns (out, ids, stats). ``stats`` = (lb, z, valid_n, assign[E], psum[E], ent_sum, rows[E], gate_sum, gate_max_sum) the first time
         a given ``ids`` tensor is seen (the routing decision, or the supplied forced ids); zeros when the routing is
@@ -256,6 +276,8 @@ class MoEFFN(nn.Module):
         B, L, d = x.shape
         k, mode = self.k, self.gate_mode
         flat = x.reshape(-1, d)
+        if self.n == 1 and k == 1 and mode == "softmax":
+            return self._dense(flat, B, L, fresh=ids is None, valid=valid)
         vb = None if valid is None else valid.reshape(-1).bool()
         fresh = ids is None
         rin = flat
