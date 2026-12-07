@@ -191,7 +191,11 @@ Findings:
   - one-hot memory;
   - test gaps.
 
-  The fixes are in progress. The first two do not affect these runs: no NaNs or resumes occurred.
+  The first two did not affect these runs: no NaNs or resumes occurred.
+  - All findings were fixed over four review rounds. Codex approved `8cf1c8d`, and it was merged to master as `baf0023`.
+  - Later rounds added: ranking by logits for saturated sigmoid selection, integer load counts, config type validation, and skipping entropy work on reuse passes.
+  - With default settings, fixed-batch losses match pre-merge master to about 1e-6.
+  - In WSL with the GPU: 122 tests pass, 1 skipped.
 
 ## Recommended settings so far
 
