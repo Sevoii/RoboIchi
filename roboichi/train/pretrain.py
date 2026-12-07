@@ -29,6 +29,7 @@ from roboichi.data.pretrain import PretrainDataset, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.train.moe_spec import SpecCounts
+from roboichi.train.muon import BatchedMuon
 from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss
 
 
@@ -110,8 +111,10 @@ DEFAULTS = {
              "history_dropout": 0.15, "suit_perm": "random", "pad_to_multiple": 64, "bucket_size": 128,
              "eval_batches": 16, "eval_workers": 0, "train_split": "train", "val_split": "val"},
     "optim": {"lr_adamw": 1e-3, "lr_muon": 1e-3, "wd_adamw": 0.01, "wd_muon": 0.01, "betas": [0.9, 0.95],
-              "muon_momentum": 0.95, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
+              "muon_momentum": 0.95, "muon_impl": "batched", "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
               "min_lr_ratio": 0.1, "decay_frac": 0.2},
+    # optim.muon_impl "batched" (default; roboichi.train.muon.BatchedMuon, NS batched over same-shape matrices, same math and
+    # state layout as torch's) | "torch" (torch.optim.Muon, serial per-matrix NS).
     # system: low_priority -> BELOW_NORMAL (Windows) / nice 10 (Linux) for trainer + loader workers;
     # torch_threads -> torch.set_num_threads in the trainer (loader workers always use 1; 0 = leave torch default).
     # moe: balance "loss" (Switch loss, default) | "bias" (aux-loss-free selection bias, Switch weight forced to 0);
@@ -216,8 +219,12 @@ def build_optimizers(model, o, moe=None):
                             "weight_decay": o["wd_muon"] if r_wd is None else r_wd})
         muon = muon_groups
     if muon:
-        opts["muon"] = torch.optim.Muon(muon, lr=o["lr_muon"], weight_decay=o["wd_muon"],
-                                        momentum=o["muon_momentum"], adjust_lr_fn="match_rms_adamw")
+        impl = o.get("muon_impl", "batched")
+        if impl not in ("batched", "torch"):
+            raise ValueError(f"optim.muon_impl must be 'batched' or 'torch', got {impl!r}")
+        muon_cls = BatchedMuon if impl == "batched" else torch.optim.Muon
+        opts["muon"] = muon_cls(muon, lr=o["lr_muon"], weight_decay=o["wd_muon"],
+                                momentum=o["muon_momentum"], adjust_lr_fn="match_rms_adamw")
     opts["adamw"] = torch.optim.AdamW(groups, lr=o["lr_adamw"], betas=tuple(o["betas"]))
     return opts
 
