@@ -501,3 +501,41 @@ What the ablations show:
 - (b) no balancing (u = 0);
 - (c) top-2 instead of top-4 with gentle balancing. The router mostly relies on about 2 experts, so this could make the routed path cheaper.
 - Each is judged on NLL, the routed-off and random ablation deltas, long-window gate mass per expert, and tok/s.
+
+### 10.4 Balance experiments and a dense looped core vs MoE (2026-12-07)
+
+**Dense core.** `n_experts=1`, top-1, softmax gate, `moe_expert_div=1`. The gate is identically 1, so the shared half plus expert 0 form one dense SwiGLU of width `ffn_hidden`. That is the same active FFN compute per token as gate_b (shared + 4 × width/4).
+- A fast path in `MoEFFN._dense` skips the router and dispatch, so the speed comparison is fair. It still runs two half-width matmuls instead of one.
+- No balance loss and no z-loss.
+- Total parameters are much smaller than gate_b.
+
+All runs used daytime limits, WSL and compile.
+
+**Proxy** (100M tokens, same seed and data, LR 4e-3, 32k tokens/step):
+
+| run | val NLL | acc_w | riichi | push/fold | call | tok/s | per-step effective experts, block 0 / 1 |
+|---|---|---|---|---|---|---|---|
+| gate_b, score bias u 0.02 | 0.5442 | 0.7932 | 0.726 | 0.734 | 0.921 | 109.0k | 25.4 / 25.5 |
+| gate_b, logit bias u 0.02 | 0.5446 | 0.7940 | 0.723 | 0.735 | 0.919 | 109.2k | 31.9 / 32.0 |
+| gate_b, logit bias u 0.002 | 0.5478 | 0.7924 | 0.718 | 0.731 | 0.919 | 113.6k | 12.9 / 9.7 |
+| gate_b, no balancing | **0.5425** | 0.7930 | 0.723 | 0.740 | 0.919 | 114.7k | 6.1 / 8.4 (19–23 dead) |
+| gate_b top-2, logit u 0.002 | 0.5510 | 0.7910 | 0.715 | 0.735 | 0.918 | 119.0k | — |
+| **dense core** | **0.5432** | 0.7931 | 0.723 | 0.737 | 0.921 | **145.7k** | — |
+
+**Base** (650 steps, 42.6M tokens, LR 2e-3, 65k tokens/step, no EMA):
+
+| run | val NLL | acc_w | riichi | push/fold | call | tok/s | peak memory |
+|---|---|---|---|---|---|---|---|
+| gate_b, score bias (§9) | 0.6221 | 0.768 | 0.667 | 0.706 | 0.913 | 27.3k | 7.0 GB |
+| gate_b, logit bias | 0.6242 | 0.769 | 0.666 | 0.701 | 0.915 | 29.5k | 7.0 GB |
+| **dense core** | **0.6216** | 0.769 | 0.672 | 0.699 | 0.916 | **33.1k** | **5.4 GB** |
+
+Findings:
+- **Dense ties the best MoE at equal tokens** on both sizes: proxy 0.5432 vs 0.5425–0.5446, base 0.6216 vs 0.6221–0.6242, all within noise.
+  - It is 34% faster on proxy and 12–21% faster on base, and uses 1.6 GB less memory at base.
+  - So at equal wall-clock time dense trains more, and it wins on NLL per hour.
+- **MoE balancing variants:** none beats no balancing. When the router collapses to about 6–8 experts, NLL is unchanged. Gentle balancing (u 0.002) is slightly worse, and top-2 is worse (0.5510).
+  - Together with §10.3, this means the routed capacity beyond one dense FFN's worth of compute is not used at these budgets.
+- **The first dense proxy attempt died** at step 430 with a generic `CUDA error: unknown error`, probably a WSL/driver fault. The same code ran cleanly on base and on the rerun. The log is kept as `runs/sweep_dense_crashed.log` in WSL.
+- **Open question:** does MoE pull ahead with far more tokens (a full epoch is about 4B)? These runs reach 100M on proxy and 43M on base.
+  - The clean test is a dense run matched to `base_gb_5h`: 6,500 steps, 426M tokens, EMA 0.999, against 0.4822 raw and 0.4803 EMA.
