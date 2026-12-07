@@ -112,3 +112,11 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
     - libriichi gets built in WSL.
   - **EMA of weights and label smoothing (over legal actions)** get one proxy test each on gate_b (branch `wp/emals`).
   - Dropout and narrowing the decision weights are skipped for now.
+- 2026-12-07 (night): `wp/emals`, `wp/arena` and `wp/expertfast` are merged, all Codex approved. libriichi is built in WSL.
+  - gate_b results, all in `tuning_results.md`:
+    - label smoothing gives no gain (§8);
+    - EMA is neutral at the end of a run and helps mid-run (§8);
+    - base gate_b is 0.0027 NLL better at equal cost (§9);
+    - expertfast speed (§7).
+  - The configs now hold gate_b and the tuned settings.
+  - Next: the user decides the pretraining run size; then the first head-to-head vs Mortal once a trained checkpoint exists.

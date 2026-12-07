@@ -224,11 +224,13 @@ Findings:
 | tokens per step | 32,768 | 65,536 (larger is likely better for long runs; not swept on base) |
 | aux weights | ×2 | ×2 |
 | warmup | 10% of steps | 10% of steps |
-| MoE | **gate_b** (decided 2026-12-07: main architecture going forward) | gate_b; not yet checked on base |
+| MoE | **gate_b** (decided 2026-12-07: main architecture going forward) | gate_b (base check §9) |
 | torch.compile | on (WSL) | on (WSL) |
 
 - No instability appeared on any axis, so the optional warmup / final-LR axis (plan step 4) was skipped.
-- The configs are not updated yet. They will be updated once §6 is in.
+- `configs/proxy.toml` and `configs/base.toml` hold these settings plus the gate_b MoE settings, as of commit 3c05724.
+- Base also turns on EMA (0.999).
+- Label smoothing stays off (§8).
 
 ## Speed (RTX 3060)
 
@@ -305,3 +307,23 @@ Findings:
   - The gate_b_ema raw run matches gate_b to 0.0008, which is within noise.
   - **Recommended for the long run.** It is cheap (one fp32 weight copy). It gives better intermediate checkpoints, and it matters more with a WSD or long-plateau schedule. Use a decay of about 0.999 for a run with many more steps.
 - Label smoothing and EMA are not combined.
+
+## 9. Base check: gate_b vs 8-expert softmax top-1
+
+Same setup as §4: base preset, LR 2e-3, 65,536 tokens/step, 650 steps (about 42.6M tokens), aux ×2. Run at night on pre-expertfast code.
+
+| Run | MoE | NLL | acc_w | riichi | push | call | near | ent | tok/s |
+|---|---|---|---|---|---|---|---|---|---|
+| base_lr2 (§4) | 8 experts, softmax top-1, Switch loss | 0.6248 | 0.768 | 0.668 | 0.707 | 0.914 | 0.753 | 2.04/2.03 (max 2.08) | 29.7k |
+| base_gate_b | gate_b | **0.6221** | 0.768 | 0.667 | 0.706 | 0.913 | 0.753 | 2.22/2.09 (max 3.47) | 27.3k |
+
+Findings:
+- **gate_b is 0.0027 NLL better on base, against 0.007 on proxy.**
+  - That is about twice the measured noise (0.0013), so it is a small, plausible gain; accuracy is equal.
+  - On proxy the gap grew with training: it led from about 20M tokens and widened afterwards. This base run is only 42.6M tokens, so the long-run gap is still unknown.
+- **Speed at base cost:**
+  - gate_b on pre-expertfast code is 8% slower than the old MoE (27.3k vs 29.7k tok/s).
+  - expertfast adds about 7% on base, which roughly cancels that.
+  - So at base size gate_b costs about the same as the old MoE.
+- **End-to-end smoke test after all merges** (master 3c05724, `configs/proxy.toml`, 60 steps, WSL): 118–134k tok/s on proxy. The original gate_b run did 72k.
+- **Tests:** in WSL with the GPU, 293 passed and 5 skipped across `tests/model`, `tests/data`, `tests/train` and `tests/arena`.
