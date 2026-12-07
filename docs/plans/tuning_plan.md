@@ -92,4 +92,10 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
   - **Speed pass.** It is split into stages, one GPU benchmarker at a time.
     1. `wp/expertfast`: stacked expert params with no per-call weight stack, 3-D params in BatchedMuon, and a padded-bmm vs `_grouped_mm` comparison. On sm86, `_grouped_mm` likely falls back to per-group mm.
     2. Then profile base end to end: attention, embedding MLPs, heads, eval overhead, compile warmup, data loading.
-  - **Checkpoints.** `wp/ckpt` moves checkpoints to safetensors. Weights and training-state tensors go in safetensors files, with non-tensor state in a JSON sidecar. There is a one-off converter for old `.pt` files.
+  - **Checkpoints, done.** Merged as `acc2125` after 4 Codex rounds; the format is in `docs/checkpoints.md`. In WSL on CPU: 189 passed, 11 skipped.
+    - Saves are immutable `ckpt_<step>_<attempts>/` generations.
+    - Each holds `model.safetensors`, `train_state.safetensors` and a strict-JSON sidecar.
+    - The best model is a `best_<step>/` export behind a `best.json` pointer.
+    - Resume checks config compatibility, and skips corrupt checkpoints.
+    - `requirements.txt` (an old UTF-16 pip freeze) is not updated. The WSL package list in `docs/wsl_setup.md` is the maintained one.
+  - **Checkpoints, original plan.** `wp/ckpt` moves checkpoints to safetensors. Weights and training-state tensors go in safetensors files, with non-tensor state in a JSON sidecar. There is a one-off converter for old `.pt` files.
