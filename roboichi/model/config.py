@@ -34,11 +34,14 @@ class ModelConfig:
     moe_top_k: int = 1          # routed experts per token
     moe_route_scale: float = 1.0  # multiplies the summed routed output
     moe_expert_div: int = 1     # routed expert hidden = expert_hidden // moe_expert_div (shared expert unchanged)
+    moe_impl: str = "auto"      # routed-expert compute: "auto" | "grouped" (torch._grouped_mm) | "padded" (bmm) | "looped" (reference)
     omniscient: bool = False    # model consumes `hands4` (critic-side input); player view ignores it
 
     def __post_init__(self):
         if self.moe_balance not in ("loss", "bias"):
             raise ValueError(f"moe_balance must be 'loss' or 'bias', got {self.moe_balance!r}")
+        if self.moe_impl not in ("auto", "grouped", "padded", "looped"):
+            raise ValueError(f"moe_impl must be 'auto', 'grouped', 'padded' or 'looped', got {self.moe_impl!r}")
         self.q_range = tuple(self.q_range)
         if self.ffn_hidden == 0:
             self.ffn_hidden = max(64, round(8 * self.d_model / 3 / 64) * 64)

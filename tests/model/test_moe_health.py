@@ -93,15 +93,15 @@ def test_revival_copies_busiest_and_logs(tmp_path, small_batches):
     done = t.revive_dead(share)
     assert done == [(0, 3, 0)]
     f = t.model.backbone.core[0].ffn
-    for a, b in zip(f.experts[3].parameters(), f.experts[0].parameters()):
-        assert torch.equal(a, b)
+    for p_ in (f.experts_up, f.experts_down):
+        assert torch.equal(p_[3], p_[0])
     assert torch.equal(f.router.weight[3], f.router.weight[0])
     mom = t.opts["muon"].state[f.router.weight]["momentum_buffer"]
     assert mom[3].abs().sum() == 0 and mom[0].abs().sum() > 0  # only the revived router row is reset
     # noisy revival differs from the source
     t.cfg["moe"]["revive_noise"] = 0.05
     t.revive_dead(share)
-    assert not torch.equal(f.experts[3].up.weight, f.experts[0].up.weight)
+    assert not torch.equal(f.experts_up[3], f.experts_up[0])
 
 
 def test_jitter_only_early_and_training(tmp_path, small_batches):
@@ -137,15 +137,14 @@ def test_unused_expert_is_not_touched_by_optimizer(tmp_path, small_batches, dev)
     for blk in t.model.backbone.core:
         blk.ffn.route_bias[3] = -1e4  # expert 3 receives no rows from now on
     f = t.model.backbone.core[0].ffn
-    before = [p.detach().clone() for p in f.experts[3].parameters()]
-    mom = t.opts["muon"].state[f.experts[3].up.weight]["momentum_buffer"].clone()
+    before = [p.detach()[3].clone() for p in (f.experts_up, f.experts_down)]
+    mom = t.opts["muon"].state[f.experts_up]["momentum_buffer"][3].clone()
     rec = t.train_step()
     assert rec["moe/share"][0][3] == 0
-    for a, b in zip(before, f.experts[3].parameters()):
+    for a, b in zip(before, (f.experts_up[3], f.experts_down[3])):
         assert torch.equal(a, b)  # no momentum / weight-decay update either
-    assert torch.equal(mom, t.opts["muon"].state[f.experts[3].up.weight]["momentum_buffer"])
-    assert not torch.equal(before[0], before[0] + 1) and any(
-        not torch.equal(p, q) for p, q in zip(f.experts[0].parameters(), [p.clone() for p in f.experts[1].parameters()]))
+    assert torch.equal(mom, t.opts["muon"].state[f.experts_up]["momentum_buffer"][3])
+    assert not torch.equal(f.experts_up[0], f.experts_up[1])
 
 
 def test_skipped_attempt_leaves_bias_unchanged(tmp_path, small_batches, monkeypatch):

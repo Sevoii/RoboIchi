@@ -172,7 +172,7 @@ def test_optimizer_groups_and_schedule():
     muon = {id(p) for g in opts["muon"].param_groups for p in g["params"]}
     adam = {id(p) for g in opts["adamw"].param_groups for p in g["params"]}
     assert not muon & adam and len(muon) + len(adam) == len(list(m.parameters()))
-    assert all(p.ndim == 2 for g in opts["muon"].param_groups for p in g["params"])
+    assert all(p.ndim in (2, 3) for g in opts["muon"].param_groups for p in g["params"])
     o = dict(DEFAULTS["optim"], warmup_steps=10)
     assert lr_scale(0, o, 100) < lr_scale(9, o, 100) == 1.0
     assert lr_scale(100, o, 100) == pytest.approx(o["min_lr_ratio"])

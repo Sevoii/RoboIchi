@@ -34,7 +34,7 @@ def _ref(m, x, ids=None):
             g = g / g.sum()
         o = m.shared(flat[t:t + 1])[0]
         for gi, e in zip(g, chosen):
-            o = o + m.route_scale * gi * m.experts[e](flat[t:t + 1])[0]
+            o = o + m.route_scale * gi * m.expert(e, flat[t:t + 1])[0]
         outs.append(o)
     return torch.stack(outs).view_as(x)
 
@@ -93,7 +93,7 @@ def test_topk_matches_bruteforce(gate):
 
 def test_expert_div_widths():
     m = _ffn(moe_expert_div=4)
-    assert m.experts[0].down.in_features * 4 == m.shared.down.in_features
+    assert m.experts_down.shape[-1] * 4 == m.shared.down.in_features
     out, _, _ = m(torch.randn(1, 4, D))
     assert torch.isfinite(out).all()
 
@@ -410,7 +410,7 @@ def test_forced_underflow_healthy_unselected_matches_stable_reference():
     g = torch.softmax(torch.nn.functional.logsigmoid(lg), 0)  # [1 / (1 + e^-1), e^-1 / (1 + e^-1)]
     assert float(g.sum()) == pytest.approx(1.0)
     flat = x.reshape(-1, D)
-    ref = m.shared(flat) + sum(float(g[i]) * m.experts[e](flat) for i, e in enumerate([1, 2]))
+    ref = m.shared(flat) + sum(float(g[i]) * m.expert(e, flat) for i, e in enumerate([1, 2]))
     torch.testing.assert_close(out.reshape(-1, D), ref, atol=1e-5, rtol=1e-5)
     assert float(st[7]) / 16 == pytest.approx(0.5) and float(st[8]) / 16 == pytest.approx(float(g.max()), rel=1e-5)
     # fresh routing with every logit saturated (healthy expert absent) stays finite as well
@@ -512,3 +512,40 @@ def test_compiled_grouped_backbone_gpu(forced):
     _bf16_close(hc, ho)
     for n in go:
         _bf16_close(gc[n], go[n])
+
+
+def test_old_modulelist_checkpoint_loads_identically():
+    """A state_dict in the old layout (experts.{i}.up.weight / .down.weight) loads into the stacked parameters."""
+    m = _ffn(n_experts=4, moe_top_k=2, moe_gate="sigmoid_norm")
+    old = {k: v.clone() for k, v in m.state_dict().items() if not k.startswith("experts_")}
+    for e in range(4):
+        old[f"experts.{e}.up.weight"] = m.experts_up[e].detach().clone()
+        old[f"experts.{e}.down.weight"] = m.experts_down[e].detach().clone()
+    m2 = _ffn(n_experts=4, moe_top_k=2, moe_gate="sigmoid_norm")
+    with torch.no_grad():
+        for p_ in m2.parameters():
+            p_.add_(1.0)
+    assert not torch.equal(m2.experts_up, m.experts_up)
+    res = m2.load_state_dict(old)
+    assert not res.missing_keys and not res.unexpected_keys
+    x = torch.randn(2, 8, D)
+    torch.testing.assert_close(m2(x)[0], m(x)[0], atol=0, rtol=0)
+
+
+def test_old_checkpoint_loads_into_full_model():
+    from roboichi.model.model import MahjongModel as RoboIchi
+    cfg = preset("tiny", n_experts=4)
+    a, b = RoboIchi(cfg), RoboIchi(cfg)
+    sd = {}
+    for k, v in a.state_dict().items():
+        for name in ("up", "down"):
+            if k.endswith(f".ffn.experts_{name}"):
+                for e in range(4):
+                    sd[f"{k[:-len(f'experts_{name}')]}experts.{e}.{name}.weight"] = v[e].clone()
+                break
+        else:
+            sd[k] = v
+    assert any(".experts.0.up.weight" in k for k in sd)
+    b.load_state_dict(sd)
+    for (n1, p1), (n2, p2) in zip(a.named_parameters(), b.named_parameters()):
+        assert n1 == n2 and torch.equal(p1, p2)

@@ -252,3 +252,48 @@ def test_trainer_impl_selection():
     o["muon_impl"] = "bogus"
     with pytest.raises(ValueError):
         build_optimizers(_Tiny(), o)
+
+
+@pytest.mark.parametrize("device", DEV)
+@pytest.mark.parametrize("nesterov", [True, False])
+@pytest.mark.parametrize("workspace_mib", [16, 0.002])  # tiny workspace splits a stacked param across chunks
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_stacked_3d_equals_torch_per_slice(device, nesterov, workspace_mib, dtype):
+    if dtype == torch.bfloat16 and nesterov is False:
+        pytest.skip("bf16 without nesterov delegates to torch (covered by the 2-D parity test)")
+    shapes = [(5, 24, 12), (4, 12, 24), (3, 16, 16)]
+    stacked = make(device, shapes=shapes, dtype=dtype)
+    sliced = [[torch.nn.Parameter(p.detach()[i].clone()) for i in range(p.shape[0])] for p in stacked]
+    flat = [q for g in sliced for q in g]
+    oa = torch.optim.Muon(flat, nesterov=nesterov, **kw())
+    ob = BatchedMuon(stacked, nesterov=nesterov, workspace_mib=workspace_mib, **kw())
+    t = tols(device, dtype)
+    for s in range(4):
+        set_grads(stacked, s, device)
+        for p, g in zip(stacked, sliced):
+            for i, q in enumerate(g):
+                q.grad = p.grad[i].clone()
+        oa.step()
+        ob.step()
+        for p, g in zip(stacked, sliced):
+            torch.testing.assert_close(p, torch.stack([q.detach() for q in g]), **t)
+            torch.testing.assert_close(ob.state[p]["momentum_buffer"], torch.stack([oa.state[q]["momentum_buffer"] for q in g]), **t)
+
+
+def test_3d_mixed_with_2d_and_torch_impl_rejects_3d():
+    ps = make("cpu", shapes=[(4, 8, 8), (8, 8)])
+    o = BatchedMuon(ps, **kw())
+    set_grads(ps, 0, "cpu")
+    o.step()
+    assert o.state[ps[0]]["momentum_buffer"].shape == (4, 8, 8)
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.ParameterDict({"core": torch.nn.Parameter(torch.randn(2, 8, 8))})
+
+    opt = copy.deepcopy(DEFAULTS["optim"])
+    assert isinstance(build_optimizers(M(), opt)["muon"], BatchedMuon)
+    opt["muon_impl"] = "torch"
+    with pytest.raises(ValueError, match="3-D"):
+        build_optimizers(M(), opt)

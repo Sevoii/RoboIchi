@@ -61,6 +61,7 @@ class MahjongModel(nn.Module):
         """(total, active per token): active = everything except the routed experts that a token skips."""
         c = self.cfg
         total = sum(p.numel() for p in self.parameters())
-        per_expert = sum(p.numel() for p in self.backbone.core[0].ffn.experts[0].parameters())
+        f = self.backbone.core[0].ffn
+        per_expert = (f.experts_up.numel() + f.experts_down.numel()) // c.n_experts
         inactive = c.n_core * (c.n_experts - c.moe_top_k) * per_expert
         return total, total - inactive
