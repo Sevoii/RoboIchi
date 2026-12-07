@@ -277,7 +277,8 @@ def publish_best(run_dir, model_sd, step, cfg):
     run_dir = Path(run_dir)
     name = f"best_{step:08d}"
     prev = best_name(run_dir)
-    if not (run_dir / name).exists():
+    if not export_complete(run_dir / name):
+        shutil.rmtree(run_dir / name, ignore_errors=True)  # incomplete leftover
         export_model(run_dir / name, model_sd, step, cfg)
     _atomic_write_text(run_dir / BEST_POINTER, json.dumps({"dir": name, "step": step}))
     keep = {name, prev}
@@ -294,6 +295,17 @@ def best_name(run_dir):
         return name if isinstance(name, str) and BEST_RE.match(name) else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def export_complete(d):
+    d = Path(d)
+    try:
+        if not (d / "config.json").is_file():
+            return False
+        with safe_open(d / MODEL_FILE, "pt") as f:
+            return (f.metadata() or {}).get("format") == "roboichi-model"
+    except Exception:
+        return False
 
 
 def best_step(run_dir):
@@ -356,6 +368,9 @@ def read_meta(p):
             _check_headers(p, meta, fs.metadata(), fm.metadata(), None)
             if set(fs.keys()) != set(side["paths"]):
                 raise ValueError(f"{p}: tensor index does not match {STATE_FILE}")
+        if not isinstance(side["state"], dict):
+            raise ValueError(f"{p}: trainer state payload is not an object")
+        join(side["state"], dict.fromkeys(side["paths"]))  # structure/reference/limits check; tensors stubbed
     except ValueError:
         raise
     except Exception as e:  # SafetensorError, OSError, KeyError, ...

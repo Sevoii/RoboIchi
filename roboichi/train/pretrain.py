@@ -638,6 +638,11 @@ class Trainer:
                 have = saved.get(sec, {}).get(k, self.LEGACY_DEFAULTS.get((sec, k), None))
                 if have is not None and have != self.cfg[sec][k]:
                     diff.append(f"{sec}.{k}: saved {have!r} != current {self.cfg[sec][k]!r}")
+        m = dict(saved["model"])  # effective model settings (preset defaults filled in)
+        m["moe_balance"] = saved.get("moe", {}).get("balance", "loss")
+        old = preset(m.pop("preset"), **m)
+        if old.dropout != self.mcfg.dropout:
+            diff.append(f"model.dropout: saved {old.dropout!r} != current {self.mcfg.dropout!r}")
         if diff and not allow:
             raise ValueError("cannot resume exactly: " + "; ".join(diff) + " (pass allow_config_change / "
                              "--allow-config-change to continue anyway)")
@@ -668,13 +673,14 @@ class Trainer:
     def reconcile_best(self):
         """A crash between the checkpoint and the best-export publication leaves best_val ahead of the export:
         the checkpoint's model *is* that best model, so re-export it."""
-        if self.best_step is None or ckptio.best_step(self.run_dir) == self.best_step:
+        have = ckptio.best_step(self.run_dir)
+        if self.best_step is None or (have == self.best_step and ckptio.export_complete(ckptio.resolve_best(self.run_dir))):
             return
         if self.best_step == self.step:
             print(f"re-publishing best export for step {self.step}", flush=True)
             ckptio.publish_best(self.run_dir, self.model.state_dict(), self.step, self.cfg)
-        elif (ckptio.best_step(self.run_dir) or -1) < self.best_step:
-            warnings.warn(f"best export is stale/missing (have {ckptio.best_step(self.run_dir)}, expected step "
+        elif have != self.best_step:
+            warnings.warn(f"best export is stale/missing (have {have}, expected step "
                           f"{self.best_step}) and its model is not recoverable from this checkpoint")
 
     # ---- loop -----------------------------------------------------------------------------------------------

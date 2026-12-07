@@ -302,3 +302,13 @@ def test_byte_order_normalised_and_scalar_payload_typed(tmp_path):
         d = _tamper(sub, lambda s, bad=bad: s["state"].update(bad=bad))
         with pytest.raises(ValueError):
             ckpt.load_checkpoint(d)
+
+
+@pytest.mark.parametrize("edit", [lambda s: s.update(state=None), lambda s: s["state"].update(bad={"__t__": "t99"}),
+                                  lambda s: s.update(state=[1, 2])])
+def test_broken_state_payload_in_valid_envelope_falls_back(tmp_path, edit):
+    ckpt.save_checkpoint(tmp_path / "ckpt_00000001", {"w": torch.zeros(1)}, {"t": torch.ones(1)}, 1, {})
+    d = _tamper(tmp_path, edit)
+    d.rename(tmp_path / "ckpt_00000002")
+    with pytest.warns(UserWarning, match="unusable"):
+        assert [p.name for p in ckpt.list_checkpoints(tmp_path)] == ["ckpt_00000001"]

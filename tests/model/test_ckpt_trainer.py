@@ -190,3 +190,34 @@ def test_legacy_checkpoint_without_muon_impl_means_torch(tmp_path, small_batches
     with pytest.raises(ValueError, match="muon_impl"):  # current default is batched
         _mk(_cfg(), "b", tmp_path, small_batches).load(old)
     _mk(_cfg("optim.muon_impl=\"torch\""), "c", tmp_path, small_batches).load(old)
+
+
+def test_missing_or_incomplete_best_export_rebuilt_on_resume(tmp_path, small_batches):
+    import shutil
+    cfg = _cfg()
+    a = _mk(cfg, "a", tmp_path, small_batches)
+    a.train_step()
+    a.save(best=True)
+    target = ckpt.resolve_best(a.run_dir)
+    for damage in ("delete", "incomplete"):
+        if damage == "delete":
+            shutil.rmtree(target)
+        else:
+            target.mkdir(exist_ok=True)
+            (target / "config.json").write_text("{}")  # no model file
+        b = _mk(cfg, "a", tmp_path, small_batches)
+        b.load(b.latest())
+        assert ckpt.export_complete(ckpt.resolve_best(b.run_dir))
+        w = ckpt.load_model_weights(b.run_dir)
+        assert all(torch.equal(w[k], v) for k, v in b.model.state_dict().items())
+        if damage == "delete":
+            shutil.rmtree(target)
+            target.mkdir()
+            (target / "config.json").write_text("{}")
+            (target / "model.safetensors").write_bytes(b"junk")
+
+
+def test_resume_requires_same_dropout(tmp_path, small_batches):
+    ck = _mk(_cfg(), "a", tmp_path, small_batches).save()
+    with pytest.raises(ValueError, match="dropout"):
+        _mk(_cfg("model.dropout=0.1"), "b", tmp_path, small_batches).load(ck)
