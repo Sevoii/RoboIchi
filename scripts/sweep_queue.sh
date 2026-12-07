@@ -27,6 +27,9 @@ for r in "$@"; do case $r in
   gate_a) run gate_a "${PROXY[@]}" --set model.moe_gate=\"sigmoid\" --set model.moe_top_k=1 --set model.n_experts=8 --set moe.balance=\"bias\" --set moe.bias_update=0.02 --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0.0 --set loss.w_z=1e-4 ;;
   gb_score) run gb_score "${PROXY[@]}" "${GB[@]}" --set model.moe_bias_space=\"score\" ;;   # control on current code
   gb_logit) run gb_logit "${PROXY[@]}" "${GB[@]}" --set model.moe_bias_space=\"logit\" ;;   # tuning_results §10.1 fix
+  gb_logit_u002) run gb_logit_u002 "${PROXY[@]}" "${GB[@]}" --set model.moe_bias_space=\"logit\" --set moe.bias_update=0.002 ;;  # §10.3 (a)
+  gb_nobal) run gb_nobal "${PROXY[@]}" "${GB[@]}" --set model.moe_bias_space=\"logit\" --set moe.bias_update=0.0 ;;             # §10.3 (b)
+  gb_top2_u002) run gb_top2_u002 "${PROXY[@]}" "${GB[@]}" --set model.moe_bias_space=\"logit\" --set moe.bias_update=0.002       --set model.moe_top_k=2 ;;                                                                                               # §10.3 (c)
   base_gb_logit) run base_gb_logit --config configs/base.toml "${GB[@]}" --set model.moe_bias_space=\"logit\"       --set optim.lr_adamw=2e-3 --set optim.lr_muon=2e-3 --set train.tokens_per_step=65536 --set train.max_steps=650       --set train.eval_every=65 --set train.ckpt_every=650 --set optim.warmup_steps=65 --set train.ema_decay=0.0       --set train.max_minutes=75 ;;
   gate_b) run gate_b "${PROXY[@]}" --set model.moe_gate=\"sigmoid_norm\" --set model.moe_top_k=4 --set model.n_experts=32 --set model.moe_expert_div=4 --set model.moe_route_scale=1.0 --set moe.balance=\"bias\" --set moe.bias_update=0.02 --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0.0 --set loss.w_z=1e-4 ;;
   moe_b) run moe_b "${PROXY[@]}" --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0 ;;
