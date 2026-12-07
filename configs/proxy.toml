@@ -37,3 +37,14 @@ ckpt_every = 250
 # [loss]
 # w_lb = 0.01                # Switch balance loss weight (lower -> sharper per-token routing; forced 0 if moe.balance="bias")
 # w_z = 0.001                # router z-loss weight
+
+# Opt-in training options (defaults shown; off = unchanged behaviour). Override with --set train.ema_decay=0.9995 ...
+# [train]
+# ema_decay = 0.0          # >0 (typ. 0.999..0.9999): fp32 EMA of the parameters, updated after each successful (non-skipped) step
+# ema_start_step = 0       # shadow tracks the raw weights up to this step, EMA recursion afterwards
+# ema_eval = "both"        # "both" -> val/... (raw) and val_ema/... | "ema" | "raw"
+# best_on = "auto"         # best-checkpoint metric: "auto" = val_ema/policy_nll when EMA is evaluated, else val/policy_nll | "ema" | "raw"
+#                          # the best_<step>/ export then holds those weights (recorded as export.weights in config.json / header)
+# [loss]
+# label_smoothing = 0.0    # eps in [0,1): (1-eps) on the human action + eps/|legal| on each legal action (policy and kan-select);
+#                          # val/policy_nll and loss/policy stay unsmoothed, the smoothed training loss is loss/policy_smooth

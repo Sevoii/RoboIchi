@@ -45,6 +45,13 @@ Positions: RoPE in attention (no learned absolute positions).
 `L = sum(dec_weight * CE_policy) / sum(dec_weight) + sum_k w_k * L_aux_k + w_lb * L_balance + w_z * L_z`.
 Decisions with weight 0 (forced) contribute no policy loss. Log each term separately.
 
+**Label smoothing** (`loss.label_smoothing = eps`, default 0 = unchanged): the policy target (46-way head, and the
+34-way kan-select head for kan-select rows) is `(1-eps)` on the human action plus `eps/|legal|` on every legal action
+(the target included); illegal actions get exactly 0 mass. Implemented as `(1-eps)*CE + eps*mean_legal(-log p)`
+(`smoothed_policy_ce`). `loss/policy` and `val/policy_nll` stay the unsmoothed NLL so runs remain comparable; the
+smoothed training loss (what the total optimises) is logged as `loss/policy_smooth`. Same normaliser and decision
+weights as the plain term, so accumulation equivalence is unchanged.
+
 ## M5. Training loop (`roboichi/train/pretrain.py`, CLI `python -m roboichi.train.pretrain --config ...`)
 
 Checkpoints are safetensors directories, see `docs/checkpoints.md`.
@@ -58,6 +65,17 @@ Checkpoints are safetensors directories, see `docs/checkpoints.md`.
   write (tmp + rename), keep last K + best-val. `--resume` picks the latest.
 - Eval every N steps on a fixed val subset: weighted policy NLL and accuracy, accuracy per `dec_class` bit, per
   weight (0/1/2), kan-select accuracy, aux losses, MoE expert utilization; tokens/s and GPU memory.
+- **EMA of weights** (opt-in, `train.ema_decay`, default 0 = off; typical 0.999 to 0.9999; `train.ema_start_step`):
+  one fp32 shadow copy of all parameters, updated with `torch._foreach_lerp_` after each successful optimizer step
+  (skipped steps do not update it; up to `ema_start_step` the shadow just tracks the raw weights). Buffers (the MoE
+  route-bias) are **copied, not averaged**: eval and export use the live buffer values, since the bias is a selection
+  offset adapted to the current raw routing statistics, not a learned weight. `train.ema_eval` = `both` (default when
+  on) | `ema` | `raw`: EMA metrics are logged as `val_ema/...` next to the raw `val/...` (weights are swapped in place
+  per tensor, so no second copy, and swapped back bit-exactly). Best selection uses `val_ema/policy_nll` when EMA is
+  evaluated (`train.best_on` = `auto` | `ema` | `raw`), and then `best_<step>/model.safetensors` holds the EMA weights;
+  `export.weights` ("ema"|"raw", plus decay/start step) is recorded in the export's `config.json`, the safetensors
+  header and `best.json`. Training checkpoints keep the raw weights in `model.safetensors` and the shadow in the train
+  state (exact resume).
 - Logging: JSONL always; TensorBoard only if installed (optional import).
 
 ## M6. Tests (`tests/model/`, CPU, `tiny` preset)
