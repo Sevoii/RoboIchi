@@ -4,7 +4,7 @@
     python -m roboichi.train.pretrain --config configs/proxy.toml [--set train.max_steps=100] [--resume]
 
 Config = TOML file merged over DEFAULTS, then ``--set a.b=value`` overrides (values parsed as JSON, else string).
-Run directory ``<runs_dir>/<name>/``: config.json, metrics.jsonl, ckpt_<step>/ (safetensors checkpoint dirs, see roboichi/train/ckpt.py), best/ (model-only export).
+Run directory ``<runs_dir>/<name>/``: config.json, metrics.jsonl, ckpt_<step>/ (safetensors checkpoint dirs, see roboichi/train/ckpt.py), best_<step>/ + best.json (model-only export).
 """
 
 import argparse
@@ -559,7 +559,7 @@ class Trainer:
         return {"opt": {k: v.state_dict() for k, v in self.opts.items()},
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
-                "best_val": self.best_val, "rng": rng_state(), "config": self.cfg,
+                "best_val": self.best_val, "attempts": self.attempts, "rng": rng_state(), "config": self.cfg,
                 "index": self.index_identity(),
                 # pending revival/warning window (only needed for resume equivalence when revival is on)
                 "moe_window": ([w.cpu() for w in self._win] if self._win is not None and self.cfg["moe"]["revive_below"] > 0
@@ -567,17 +567,19 @@ class Trainer:
 
     def save(self, best=False):
         path = self.run_dir / f"ckpt_{self.step:08d}"
-        sd = self.model.state_dict()
-        ckptio.save_checkpoint(path, sd, self.state(), self.step, self.cfg)
+        ckptio.clean_tmp(self.run_dir)
+        if path not in self.checkpoints():  # same step already saved: keep that immutable generation
+            if path.exists():
+                shutil.rmtree(path)  # incomplete / unrecognised leftover with this name
+            ckptio.save_checkpoint(path, self.model.state_dict(), self.state(), self.step, self.cfg)
         if best:
-            ckptio.export_model(self.run_dir / "best", sd, self.step, self.cfg)
-        for old in self.checkpoints()[:-self.cfg["train"]["keep_last"]]:
+            ckptio.publish_best(self.run_dir, self.model.state_dict(), self.step, self.cfg)
+        for old in self.checkpoints()[:-self.cfg["train"]["keep_last"]]:  # only after the new one is published
             shutil.rmtree(old, ignore_errors=True)
         return path
 
     def checkpoints(self):
-        return sorted(p for p in self.run_dir.glob("ckpt_[0-9]*")
-                      if p.is_dir() and p.suffix not in (".tmp", ".old") and (p / ckptio.JSON_FILE).exists())
+        return ckptio.list_checkpoints(self.run_dir)
 
     def latest(self):
         ckpts = self.checkpoints()
@@ -611,10 +613,24 @@ class Trainer:
         if bad:
             raise ValueError("cannot resume: routing config changed: " + "; ".join(bad))
 
-    def load(self, path):
+    # Settings that must match for an exact continuation (the LR lambda is rebuilt from the *current* config).
+    EXACT_KEYS = {"train": ("max_steps",), "optim": ("schedule", "warmup_steps", "min_lr_ratio", "decay_frac", "muon_impl")}
+
+    def check_exact_config(self, saved, allow):
+        diff = [f"{sec}.{k}: saved {saved[sec][k]!r} != current {self.cfg[sec][k]!r}"
+                for sec, keys in self.EXACT_KEYS.items() for k in keys
+                if k in saved.get(sec, {}) and saved[sec][k] != self.cfg[sec][k]]
+        if diff and not allow:
+            raise ValueError("cannot resume exactly: " + "; ".join(diff) + " (pass allow_config_change / "
+                             "--allow-config-change to continue anyway)")
+        if diff:
+            print("resuming with changed settings: " + "; ".join(diff), flush=True)
+
+    def load(self, path, allow_config_change=False):
         msd, s = ckptio.load_checkpoint(path)
         self.check_stream_config(s["config"], s.get("index"))
         self.check_routing_config(s["config"])
+        self.check_exact_config(s["config"], allow_config_change)
         self.model.load_state_dict(msd)
         for k, v in self.opts.items():
             v.load_state_dict(s["opt"][k])
@@ -623,6 +639,7 @@ class Trainer:
         self.scaler.load_state_dict(s["scaler"])
         self.step, self.epoch, self.best_val = s["step"], s["epoch"], s["best_val"]
         self._skip = s["batch_in_epoch"]
+        self.attempts = s.get("attempts", s["step"])  # legacy checkpoints: assume no skipped attempts
         w = s.get("moe_window")  # absent in older checkpoints
         self._win = list(w) if w is not None else None
         self.stream = None
@@ -691,19 +708,30 @@ def main(argv=None):
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--name")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--allow-config-change", action="store_true",
+                    help="on --resume, continue even if schedule/max_steps/muon_impl differ from the checkpoint")
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.set)
     if a.name:
         cfg["name"] = a.name
     runs = Path(cfg["runs_dir"]) if cfg["runs_dir"] else repo_root() / "runs"
     run_dir = runs / re.sub(r"[^\w.-]", "_", cfg["name"])
+    ck = None
+    if a.resume:  # decide before touching the run directory
+        ck = (ckptio.list_checkpoints(run_dir) or [None])[-1] if run_dir.is_dir() else None
+        if ck is None:
+            old = ckptio.legacy_checkpoints(run_dir) if run_dir.is_dir() else []
+            if old:
+                raise SystemExit(f"--resume: {run_dir} only has legacy pickle checkpoints ({old[-1].name}); convert with "
+                                 f"`python scripts/convert_ckpt.py {old[-1]} <run_dir>/ckpt_<step:08d>` and resume again")
+            raise SystemExit(f"--resume: no complete checkpoint found in {run_dir}")
     tr = Trainer(cfg, run_dir)
+    if ck is not None:
+        print("resuming from", ck, flush=True)
+        tr.load(ck, allow_config_change=a.allow_config_change)  # validates before run metadata is rewritten
     (run_dir / "config.json").write_text(json.dumps(cfg, indent=1))
     if a.config:
         (run_dir / "config.toml").write_bytes(Path(a.config).read_bytes())
-    if a.resume and (ck := tr.latest()):
-        print("resuming from", ck, flush=True)
-        tr.load(ck)
     tr.run()
 
 

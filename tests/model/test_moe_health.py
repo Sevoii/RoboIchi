@@ -202,7 +202,7 @@ def _strip_json(ck, dst, edit):
     shutil.copytree(ck, dst)
     f = dst / "train_state.json"
     s = json.loads(f.read_text())
-    edit(s)
+    edit(s["state"])
     f.write_text(json.dumps(s))
     return dst
 

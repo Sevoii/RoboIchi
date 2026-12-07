@@ -5,6 +5,7 @@
 """
 import argparse
 import json
+import os
 import pickle
 import time
 from itertools import islice
@@ -48,7 +49,10 @@ def get_batches(tpb, n, cfg):
     CACHE.mkdir(parents=True, exist_ok=True)
     p = CACHE / f"b_{tpb}_{n}.safetensors"
     if p.exists():
-        return unflatten(load_file(p))
+        try:
+            return unflatten(load_file(p))
+        except Exception as e:  # partial / corrupt cache: rebuild
+            print("bench cache unreadable, rebuilding:", e)
     from roboichi.data.pretrain import PretrainDataset, make_loader
     d = cfg["data"]
     ds = PretrainDataset(REPO / "data/index/games.npz", "train", seat="random",
@@ -56,7 +60,9 @@ def get_batches(tpb, n, cfg):
     ld = make_loader(ds, tpb, 6, 64, 128, pin_memory=False)
     ld.generator = torch.Generator().manual_seed(0)
     bs = list(islice(iter(ld), n))
-    save_file(flatten(bs), p)
+    tmp = p.with_name(f"{p.name}.tmp-{os.getpid()}")
+    save_file(flatten(bs), tmp)
+    os.replace(tmp, p)
     return bs
 
 

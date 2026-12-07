@@ -57,9 +57,8 @@ def test_optimizer_state_exact(tmp_path, cls):
     ckpt.save_checkpoint(tmp_path / "c", {"w": torch.zeros(1)}, sd, 3, {"a": 1})
     _, back = ckpt.load_checkpoint(tmp_path / "c")
     assert _eq(sd, back)
-    with safe_open(tmp_path / "c" / ckpt.STATE_FILE, "pt") as f:
-        keys = set(f.keys())
-    assert "s.opt.muon.state.0.momentum_buffer" in keys and "s.opt.adamw.state.1.exp_avg" in keys
+    paths = json.loads((tmp_path / "c" / ckpt.JSON_FILE).read_text())["paths"]
+    assert "state.opt.muon.state.0.momentum_buffer" in paths.values() and "state.opt.adamw.state.1.exp_avg" in paths.values()
     # a fresh optimizer restored from the file continues identically to the original
     m2, s2, v2 = _params()
     o2 = _opts(m2, s2, v2, cls)
@@ -96,31 +95,124 @@ def test_arbitrary_keys_3d_shared_and_header(tmp_path):
     assert meta["step"] == "7" and meta["version"] == ckpt.FORMAT_VERSION and meta["config_sha256"] == ckpt.config_hash({"k": "v"})
 
 
-def test_atomic_write_keeps_previous(tmp_path, monkeypatch):
-    sd = {"w": torch.ones(2)}
-    ckpt.save_checkpoint(tmp_path / "c", sd, {"step": 1}, 1, {})
-    real = ckpt.save_file
-    calls = []
+def _fail_nth(monkeypatch, n):
+    real, calls = ckpt._replace, []
 
-    def boom(*a, **k):
+    def flaky(a, b):
         calls.append(1)
-        if len(calls) == 2:  # model file written, train state fails mid-way
+        if len(calls) == n:
             raise RuntimeError("crash")
-        return real(*a, **k)
+        return real(a, b)
 
-    monkeypatch.setattr(ckpt, "save_file", boom)
+    monkeypatch.setattr(ckpt, "_replace", flaky)
+    return lambda: monkeypatch.setattr(ckpt, "_replace", real)
+
+
+def test_failure_during_checkpoint_publication_keeps_previous(tmp_path, monkeypatch):
+    ckpt.save_checkpoint(tmp_path / "ckpt_00000001", {"w": torch.ones(2)}, {"step": 1}, 1, {})
+    undo = _fail_nth(monkeypatch, 1)
     with pytest.raises(RuntimeError):
-        ckpt.save_checkpoint(tmp_path / "c", {"w": torch.zeros(2)}, {"step": 2}, 2, {})
-    monkeypatch.setattr(ckpt, "save_file", real)
-    got, st = ckpt.load_checkpoint(tmp_path / "c")
-    assert st["step"] == 1 and torch.equal(got["w"], sd["w"])
-    assert [p.name for p in tmp_path.iterdir()] == ["c"]
+        ckpt.save_checkpoint(tmp_path / "ckpt_00000002", {"w": torch.zeros(2)}, {"step": 2}, 2, {})
+    undo()
+    assert [p.name for p in tmp_path.iterdir()] == ["ckpt_00000001"]
+    assert ckpt.load_checkpoint(ckpt.list_checkpoints(tmp_path)[-1])[1]["step"] == 1
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])  # 1 = best dir rename, 2 = pointer swap
+def test_failure_during_best_publication_keeps_previous(tmp_path, monkeypatch, fail_at):
+    ckpt.publish_best(tmp_path, {"w": torch.ones(2)}, 1, {})
+    undo = _fail_nth(monkeypatch, fail_at)
+    with pytest.raises(RuntimeError):
+        ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 2, {})
+    undo()
+    assert torch.equal(ckpt.load_model_weights(tmp_path)["w"], torch.ones(2))  # pointer still at the old generation
+    ckpt.clean_tmp(tmp_path)
+    assert not list(tmp_path.glob("*.tmp-*"))
+    ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 2, {})  # retry succeeds, old generation pruned afterwards
+    assert torch.equal(ckpt.load_model_weights(tmp_path)["w"], torch.zeros(2))
+    assert [p.name for p in tmp_path.glob("best_*")] == ["best_00000002"]
+
+
+def test_discovery_missing_files_mixed_generations_and_order(tmp_path):
+    run = tmp_path
+    for s in (2, 10, 100):
+        ckpt.save_checkpoint(run / f"ckpt_{s:08d}", {"w": torch.zeros(1)}, {"step": s}, s, {})
+    ckpt.save_checkpoint(run / "ckpt_9", {"w": torch.zeros(1)}, {"step": 9}, 9, {})  # unpadded name
+    assert [p.name for p in ckpt.list_checkpoints(run)] == ["ckpt_00000002", "ckpt_9", "ckpt_00000010", "ckpt_00000100"]
+    (run / "ckpt_00000100" / ckpt.STATE_FILE).unlink()  # newer dir lost a file: not eligible
+    (run / "ckpt_xyz").mkdir()
+    (run / "ckpt_00000007.tmp-deadbeef").mkdir()
+    assert ckpt.list_checkpoints(run)[-1].name == "ckpt_00000010"
+    # mixed generations: swap in another generation's state file for the same step
+    ckpt.save_checkpoint(run / "other", {"w": torch.zeros(1)}, {"step": 10}, 10, {})
+    import shutil
+    shutil.copy(run / "other" / ckpt.STATE_FILE, run / "ckpt_00000010" / ckpt.STATE_FILE)
+    with pytest.raises(ValueError, match="mixed generations"):
+        ckpt.load_checkpoint(run / "ckpt_00000010")
+    assert ckpt.list_checkpoints(run)[-1].name == "ckpt_9"
+    with pytest.raises(FileExistsError):
+        ckpt.save_checkpoint(run / "ckpt_9", {"w": torch.zeros(1)}, {}, 9, {})
+
+
+def test_codec_edge_cases(tmp_path):
+    a = torch.arange(10.)
+    sd = {"v1": a[:6], "v2": a[3:9], "full": a}  # overlapping views with different shapes
+    state = {"best_val": float("inf"), "nan": float("nan"), "ninf": -float("inf"), "a.b": torch.ones(1), "a": {"b": torch.zeros(1)},
+             1: torch.ones(2), "1": torch.zeros(2), "ov1": a[:4], "ov2": a[2:6], "np": np.float32(1.5), "i": np.int64(3),
+             "arr": np.arange(5, dtype=np.uint32), "empty": torch.zeros(0, 3)}
+    ckpt.save_checkpoint(tmp_path / "c", sd, state, 0, {})
+    text = (tmp_path / "c" / ckpt.JSON_FILE).read_text()
+    json.loads(text, parse_constant=lambda c: pytest.fail(c))  # strict JSON: no Infinity / NaN literals
+    got_sd, got = ckpt.load_checkpoint(tmp_path / "c")
+    assert all(torch.equal(got_sd[k], sd[k]) for k in sd)
+    assert got["best_val"] == float("inf") and got["ninf"] == -float("inf") and got["nan"] != got["nan"]
+    assert torch.equal(got["a.b"], torch.ones(1)) and torch.equal(got["a"]["b"], torch.zeros(1))
+    assert torch.equal(got[1], torch.ones(2)) and torch.equal(got["1"], torch.zeros(2))
+    assert torch.equal(got["ov1"], a[:4]) and torch.equal(got["ov2"], a[2:6]) and got["empty"].shape == (0, 3)
+    assert type(got["np"]) is np.float32 and type(got["i"]) is np.int64 and got["arr"].dtype == np.uint32
+
+
+def _tamper(tmp_path, fn):
+    ckpt.save_checkpoint(tmp_path / "c", {"w": torch.zeros(1)}, {"x": np.arange(4, dtype=np.int64), "t": torch.ones(1)}, 0, {})
+    f = tmp_path / "c" / ckpt.JSON_FILE
+    s = json.loads(f.read_text())
+    fn(s)
+    f.write_text(json.dumps(s))
+    return tmp_path / "c"
+
+
+@pytest.mark.parametrize("edit", [
+    lambda s: s["state"]["x"].update(__nd__="object"),
+    lambda s: s["state"]["x"].update(shape=[10 ** 12]),
+    lambda s: s["state"]["x"].update(shape=[3]),
+    lambda s: s["state"]["x"].update(shape=[-1]),
+    lambda s: s["state"]["x"].update(b64="!!notbase64"),
+    lambda s: s["state"].update(bad={"__evil__": 1}),
+    lambda s: s["state"].update(bad={"__t__": "t99"}),
+    lambda s: s["state"].update(bad={"__tuple__": 5}),
+    lambda s: s["state"].update(bad={"__np__": "float32", "v": 1, "extra": 2}),
+    lambda s: s["state"].update(deep=__import__("functools").reduce(lambda a, _: [a], range(200), 1)),
+    lambda s: s["paths"].update(extra="p"),
+    lambda s: s["meta"].update(version="1"),
+])
+def test_malformed_sidecar_rejected(tmp_path, edit):
+    d = _tamper(tmp_path, edit)
+    with pytest.raises(ValueError):
+        ckpt.load_checkpoint(d)
+
+
+def test_oversized_array_declaration_does_not_allocate(tmp_path):
+    d = _tamper(tmp_path, lambda s: s["state"]["x"].update(shape=[1 << 20, 1 << 20, 1 << 20], b64=""))
+    with pytest.raises(ValueError, match="too large"):
+        ckpt.load_checkpoint(d)
 
 
 def test_export_model(tmp_path):
-    ckpt.export_model(tmp_path / "best", {"w": torch.ones(2)}, 5, {"a": 1})
-    assert torch.equal(ckpt.load_model_weights(tmp_path / "best")["w"], torch.ones(2))
-    assert json.loads((tmp_path / "best" / "config.json").read_text()) == {"a": 1}
+    ckpt.publish_best(tmp_path, {"w": torch.ones(2)}, 5, {"a": 1})
+    ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 8, {"a": 1})
+    assert [p.name for p in tmp_path.glob("best_*")] == ["best_00000008"]
+    assert torch.equal(ckpt.load_model_weights(tmp_path)["w"], torch.zeros(2))
+    assert json.loads((ckpt.resolve_best(tmp_path) / "config.json").read_text()) == {"a": 1}
 
 
 def test_legacy_pt_error_and_converter(tmp_path):
@@ -140,5 +232,8 @@ def test_legacy_pt_error_and_converter(tmp_path):
     msd, st = ckpt.load_checkpoint(tmp_path / "new")
     assert torch.equal(msd["w"], old["model"]["w"]) and st["step"] == 5
     assert _eq(st["opt"], old["opts"]) and _eq(st["rng"]["numpy"], old["rng"]["numpy"])
+    with pytest.raises(FileExistsError):
+        convert(tmp_path / "old.pt", tmp_path)  # existing dir (with unrelated files) is refused
+    assert (tmp_path / "old.pt").exists()
     convert(tmp_path / "old.pt", tmp_path / "exp", export_only=True)
     assert torch.equal(ckpt.load_model_weights(tmp_path / "exp")["w"], old["model"]["w"])
