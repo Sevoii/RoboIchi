@@ -275,3 +275,33 @@ Padded `bmm` path (`model.moe_impl="padded"`):
 - Its capacity is data-dependent. Under compile this caused a graph break that left it at 79–82k tok/s, slower than grouped.
 - With `TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1` it is pathological: 1.6k tok/s, 28 s per step, 7 GB.
 - It is kept as an opt-in, and `auto` = grouped.
+
+## 8. gate_b: label smoothing and EMA (proxy, 100M tokens)
+
+Same settings as `gate_b` in §6: `scripts/sweep_queue.sh gate_b_ls gate_b_ema`, run at night (`NIGHT=1`), on master at 982110a. That is pre-expertfast code, with BatchedMuon.
+
+| Run | Change | NLL | acc_w | riichi | push | call | near | tok/s |
+|---|---|---|---|---|---|---|---|---|
+| gate_b (§6) | – | **0.5424** | 0.7946 | 0.725 | 0.735 | 0.922 | 0.789 | 72.1k (torch Muon) |
+| gate_b_ls | `loss.label_smoothing=0.1` (legal actions) | 0.5961 | 0.7949 | 0.728 | 0.736 | 0.921 | 0.790 | 98.1k |
+| gate_b_ema | `train.ema_decay=0.998` | 0.5432 (raw) / **0.5428 (EMA)** | 0.7939 / 0.7935 | | | | | |
+
+Val NLL per eval, raw vs EMA:
+
+| Step | Raw | EMA |
+|---|---|---|
+| 1220 | 0.650 | 0.692 |
+| 1525 | 0.620 | 0.629 |
+| 1830 | 0.599 | 0.595 |
+| 2135 | 0.575 | 0.573 |
+| 2440 | 0.562 | 0.559 |
+| 2745 | 0.550 | 0.549 |
+| 3051 | 0.543 | 0.543 |
+
+Findings:
+- **Label smoothing: no accuracy gain.** All differences are 0.003 or less, within noise. Smoothing makes the model deliberately less confident, so the human-action NLL is 0.054 worse. That hurts a KL-to-human RL anchor. **Not recommended; keep `label_smoothing = 0`.**
+- **EMA: neutral at the end of a cosine run, better mid-run.**
+  - It is 0.002–0.003 better from about 60% of the run onward. The two converge as the LR decays to 0.1×, because the decay already averages.
+  - The gate_b_ema raw run matches gate_b to 0.0008, which is within noise.
+  - **Recommended for the long run.** It is cheap (one fp32 weight copy). It gives better intermediate checkpoints, and it matters more with a WSD or long-plateau schedule. Use a decay of about 0.999 for a run with many more steps.
+- Label smoothing and EMA are not combined.
