@@ -120,3 +120,8 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
     - expertfast speed (§7).
   - The configs now hold gate_b and the tuned settings.
   - Next: the user decides the pretraining run size; then the first head-to-head vs Mortal once a trained checkpoint exists.
+- 2026-12-07: user: a partial pretraining run first, 5 h at full resources; daytime limits again afterwards.
+  - Run `base_gb_5h` in WSL: `configs/base.toml` (gate_b, LR 2e-3, 65,536 tokens/step, EMA 0.999).
+  - Overrides: `max_steps=6500` (about 426M tokens, cosine to the end), eval and checkpoint every 500, `max_minutes=300` as a safety stop, `low_priority=false`, `torch_threads=8`.
+  - Afterwards the default `[system]` limits apply again (below-normal priority, 4 threads).
+  - Dan weighting: per-seat dan is in the shards (`g_dan`), and the dataset has an unused `extra_weights_fn` hook. Nothing weights by dan yet; it is an option for the full run.
