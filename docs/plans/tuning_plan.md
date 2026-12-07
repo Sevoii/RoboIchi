@@ -99,3 +99,6 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
     - Resume checks config compatibility, and skips corrupt checkpoints.
     - `requirements.txt` (an old UTF-16 pip freeze) is not updated. The WSL package list in `docs/wsl_setup.md` is the maintained one.
   - **Checkpoints, original plan.** `wp/ckpt` moves checkpoints to safetensors. Weights and training-state tensors go in safetensors files, with non-tensor state in a JSON sidecar. There is a one-off converter for old `.pt` files.
+- 2026-12-07: **decision (user): gate_b is the main architecture going forward.**
+  - It has 32 experts at width/4, top-4, a `sigmoid_norm` gate and bias balancing (u 0.02), with the router on AdamW at wd 0 and w_z 1e-4. The shared expert stays full size.
+  - Speed work and benchmarks now target gate_b only. moe_d and moe_e are dropped from comparisons.
