@@ -166,6 +166,17 @@ Findings:
   - The cause is the grouped GEMM over 32 narrow experts and four times the slots.
   - At equal wall time it would see about 63% of the tokens, so the quality win must be weighed against speed.
   - The dispatch has not been optimised for this shape yet.
+  - **Profile (2026-12-06, WSL, proxy, 32k tokens per step, bench_speed):**
+    - tok/s by config:
+
+      | Config | Eager | Compile |
+      |---|---|---|
+      | moe_d | 75.6k | – |
+      | gate_b | 60.6k | 69.0k |
+
+    - `Muon.step` takes about 54% of GPU time per step: about 3,400 small `mm` calls.
+    - Cause: experts are separate `nn.Linear` modules, so torch's Muon runs Newton–Schulz serially for each of the 32×3×2 = 192 expert matrices.
+    - Fix in progress on `wp/muonbatch`: a batched Muon that stacks same-shape matrices into one batched Newton–Schulz. It should also speed up the 8-expert models.
 - **gate_a (8 experts, top-1, plain sigmoid) collapsed.**
   - Per-token entropy is 0.16/0.38 and mean-distribution entropy is 0.40/0.60.
   - Four of eight experts in each block are nearly unused. The log warned 34 times.
