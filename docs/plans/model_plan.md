@@ -46,6 +46,8 @@ Positions: RoPE in attention (no learned absolute positions).
 Decisions with weight 0 (forced) contribute no policy loss. Log each term separately.
 
 ## M5. Training loop (`roboichi/train/pretrain.py`, CLI `python -m roboichi.train.pretrain --config ...`)
+
+Checkpoints are safetensors directories, see `docs/checkpoints.md`.
 - Config file (YAML or TOML) + CLI overrides; run dir `runs/<name>/` with config copy, `metrics.jsonl`, checkpoints.
 - Optimizers: `torch.optim.Muon` for 2-D hidden weight matrices (attention/FFN/expert/router weights);
   AdamW for embeddings, norms, biases, heads. Warmup + cosine (or WSD) schedule; grad clipping; bf16 autocast if
