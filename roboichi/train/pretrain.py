@@ -120,7 +120,9 @@ DEFAULTS = {
     # moe: balance "loss" (Switch loss, default) | "bias" (aux-loss-free selection bias, Switch weight forced to 0);
     # bias_update = u in b_i += u*sign(mean_load - load_i); jitter_steps/jitter_eps = router-input noise early on;
     # revive_below > 0 = copy the busiest expert into any expert whose share over the last log window is below it
-    # (after optim.warmup_steps); warn_below = log warning threshold on per-expert token share.
+    # (after optim.warmup_steps); warn_below = log warning threshold on per-expert SLOT share (fraction of top-k
+    # assignments; shares sum to 1 over experts), stated for 8 experts (scaled by 8 / n_experts). revive_below is a slot
+    # share too and is used as given. At moe_top_k = k > 1 the token-coverage equivalent is k times the slot share.
     # router_optimizer "muon" | "adamw" (which optimizer owns the router weights); router_lr_mult scales the router
     # group's LR; router_wd (null = the owning optimizer's normal wd). Specialization levers: these + loss.w_lb / loss.w_z.
     "moe": {"router_optimizer": "muon", "router_lr_mult": 1.0, "router_wd": None, "balance": "loss", "bias_update": 1e-3, "jitter_steps": 0, "jitter_eps": 0.01,
@@ -471,7 +473,7 @@ class Trainer:
         return rec
 
     def revive_dead(self, share):
-        """share [n_core, E] over the last log window. Returns list of (block, expert, source) revived."""
+        """share [n_core, E] = slot share (fraction of top-k assignments) over the last log window. Returns list of (block, expert, source) revived."""
         mo, done = self.cfg["moe"], []
         for j, blk in enumerate(self.model.backbone.core):
             for e in torch.nonzero(share[j] < mo["revive_below"]).flatten().tolist():
@@ -489,11 +491,11 @@ class Trainer:
         return done
 
     def warn_shares(self, share, where):
-        lo = self.cfg["moe"]["warn_below"]
+        lo = self.cfg["moe"]["warn_below"] * 8 / self.mcfg.n_experts  # slot share: 2% at 8 experts; scales with the uniform share
         for j, row in enumerate(torch.as_tensor(share).reshape(-1, torch.as_tensor(share).shape[-1])):
             bad = torch.nonzero(row < lo).flatten().tolist()
             if bad:
-                print(f"WARNING {where}: core block {j} experts {bad} below {lo:.0%} token share "
+                print(f"WARNING {where}: core block {j} experts {bad} below {lo:.2%} slot share (fraction of top-k assignments; token coverage = k x slot share) "
                       f"({[round(float(row[e]), 4) for e in bad]})", flush=True)
 
     @torch.no_grad()
@@ -593,9 +595,24 @@ class Trainer:
         if mine is not None and saved_index != mine:
             raise ValueError(f"cannot resume: dataset index changed: saved {saved_index!r} != current {mine!r}")
 
+    ROUTING_KEYS = ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div", "n_experts")
+
+    def check_routing_config(self, saved):
+        """Routing options change behaviour without changing weight shapes; resuming across a change would silently mix
+        regimes (and restore revival / bias state calibrated for the old one). Keys missing in older checkpoints take the
+        old defaults (via the dataclass defaults)."""
+        m = dict(saved["model"])
+        m["moe_balance"] = saved.get("moe", {}).get("balance", "loss")
+        old = preset(m.pop("preset"), **m)
+        bad = [f"{k}: saved {getattr(old, k)!r} != current {getattr(self.mcfg, k)!r}"
+               for k in self.ROUTING_KEYS if getattr(old, k) != getattr(self.mcfg, k)]
+        if bad:
+            raise ValueError("cannot resume: routing config changed: " + "; ".join(bad))
+
     def load(self, path):
         s = torch.load(path, map_location="cpu", weights_only=False)
         self.check_stream_config(s["config"], s.get("index"))
+        self.check_routing_config(s["config"])
         self.model.load_state_dict(s["model"])
         for k, v in self.opts.items():
             v.load_state_dict(s["opts"][k])

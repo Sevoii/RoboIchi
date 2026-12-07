@@ -210,3 +210,33 @@ def test_revival_window_persists_in_checkpoint(tmp_path, small_batches):
     v = Trainer(copy.deepcopy(cfg), tmp_path / "r", train_factory=lambda e: iter(small_batches), val_batches=[])
     v.load(tmp_path / "old.pt")  # backward compatible
     assert v._win is None
+
+
+def test_resume_rejects_changed_routing(tmp_path, small_batches):
+    import pytest
+    cfg = _cfg()
+    t = Trainer(cfg, tmp_path / "a", train_factory=lambda e: iter(small_batches), val_batches=[])
+    ck = t.save()
+    same = Trainer(copy.deepcopy(cfg), tmp_path / "b", train_factory=lambda e: iter(small_batches), val_batches=[])
+    same.load(ck)  # identical routing resumes
+    for extra, key in (("model.moe_top_k=2", "moe_top_k"), ("model.moe_gate=\"sigmoid\"", "moe_gate"),
+                       ("model.moe_route_scale=2.0", "moe_route_scale"), ("model.moe_expert_div=2", "moe_expert_div"),
+                       ("model.n_experts=8", "n_experts")):
+        u = Trainer(_cfg(extra), tmp_path / ("c" + key), train_factory=lambda e: iter(small_batches), val_batches=[])
+        with pytest.raises(ValueError, match=key):
+            u.load(ck)
+    # older checkpoint without the routing keys: old defaults are filled in
+    s = torch.load(ck, weights_only=False)
+    for k in ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div"):
+        s["config"]["model"].pop(k, None)
+    torch.save(s, tmp_path / "old.pt")
+    same.load(tmp_path / "old.pt")
+    u = Trainer(_cfg("model.moe_top_k=2"), tmp_path / "d", train_factory=lambda e: iter(small_batches), val_batches=[])
+    with pytest.raises(ValueError, match="moe_top_k"):
+        u.load(tmp_path / "old.pt")
+
+
+def test_warning_text_states_slot_share(tmp_path, capsys):
+    t = Trainer(_cfg(), tmp_path / "w2", train_factory=lambda e: iter([]), val_batches=[])
+    t.warn_shares(torch.tensor([[0.5, 0.49, 0.01, 0.0]]), "unit")
+    assert "slot share" in capsys.readouterr().out

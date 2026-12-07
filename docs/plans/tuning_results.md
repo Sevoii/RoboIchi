@@ -166,6 +166,30 @@ Findings:
   - The cause is the grouped GEMM over 32 narrow experts and four times the slots.
   - At equal wall time it would see about 63% of the tokens, so the quality win must be weighed against speed.
   - The dispatch has not been optimised for this shape yet.
+  - **Profile (2026-12-06, WSL, proxy, 32k tokens per step, bench_speed):**
+    - tok/s by config:
+
+      | Config | Eager | Compile |
+      |---|---|---|
+      | moe_d | 75.6k | – |
+      | gate_b | 60.6k | 69.0k |
+
+    - `Muon.step` takes about 54% of GPU time per step: about 3,400 small `mm` calls.
+    - Cause: experts are separate `nn.Linear` modules, so torch's Muon runs Newton–Schulz serially for each of the 32×3×2 = 192 expert matrices.
+    - Fix: `BatchedMuon` (`wp/muonbatch`, c80bb92) stacks same-shape matrices into one batched Newton–Schulz. Parameters match torch's Muon in tests, and the fixed-batch losses are identical.
+      - Optimizer step alone (synthetic, 200 matrices): 122.7 ms → 12.0 ms.
+      - End to end (WSL, proxy, compile, 32k tokens per step, 20 steps, two repeats each, tok/s):
+
+        | Config | torch Muon | BatchedMuon | Gain |
+        |---|---|---|---|
+        | moe_d (8 experts) | 103–104k | 124–125k | +20% |
+        | gate_b (32 experts, top-4) | 76–77k | 92–96k | +24% |
+
+      - gate_b is now 25% slower than moe_d on the same optimizer. Against the old moe_d speed it is only 10% slower.
+      - In the profile, `BatchedMuon.step` is now 13 ms (1.7% of GPU time).
+      - The remaining gap is the expert compute: about 2,600 small `mm` calls plus `index_add_` / `gather` in the grouped dispatch.
+    - Base (8 experts) gains only about 1% eager, since its 3.3 s step dwarfs the about 35 ms saved.
+    - Absolute tok/s varies by about 10% between sessions on this card, so compare only within a table.
 - **gate_a (8 experts, top-1, plain sigmoid) collapsed.**
   - Per-token entropy is 0.16/0.38 and mean-distribution entropy is 0.40/0.60.
   - Four of eight experts in each block are nearly unused. The log warned 34 times.
@@ -180,7 +204,11 @@ Findings:
   - one-hot memory;
   - test gaps.
 
-  The fixes are in progress. The first two do not affect these runs: no NaNs or resumes occurred.
+  The first two did not affect these runs: no NaNs or resumes occurred.
+  - All findings were fixed over four review rounds. Codex approved `8cf1c8d`, and it was merged to master as `baf0023`.
+  - Later rounds added: ranking by logits for saturated sigmoid selection, integer load counts, config type validation, and skipping entropy work on reuse passes.
+  - With default settings, fixed-batch losses match pre-merge master to about 1e-6.
+  - In WSL with the GPU: 122 tests pass, 1 skipped.
 
 ## Recommended settings so far
 
