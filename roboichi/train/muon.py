@@ -24,7 +24,7 @@ def _batched_newton_schulz(x, ns_coefficients, ns_steps, eps):
     tall = x.size(1) > x.size(2)
     if tall:
         y = y.transpose(1, 2)
-    y = y / torch.linalg.vector_norm(y, dim=(1, 2), keepdim=True).clamp(min=eps)
+    y.div_(torch.linalg.vector_norm(y, dim=(1, 2), keepdim=True).clamp(min=eps))
     for _ in range(ns_steps):
         gram = torch.bmm(y, y.transpose(1, 2))
         gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
@@ -117,5 +117,5 @@ class BatchedMuon(Muon):
                     out = _batched_newton_schulz(x, group["ns_coefficients"], group["ns_steps"], group["eps"])
                     del x
                     torch._foreach_mul_(cp, 1 - lr * wd)
-                    torch._foreach_add_(cp, list(out.to(dtype).unbind(0)), alpha=alpha)
+                    torch._foreach_add_(cp, list(out.unbind(0)), alpha=alpha)
         return loss
