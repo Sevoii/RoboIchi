@@ -145,29 +145,26 @@ class MoEFFN(nn.Module):
         With k > 1, assign counts each (token, chosen expert) pair 1/k so assign / valid_n sums to 1 over experts;
         gate_sum is the sum over tokens of the mean gate per chosen slot (always 1/k for sigmoid_norm); gate_max_sum the
         sum over tokens of the largest gate among the chosen slots (informative for sigmoid_norm); ids is [B, L, k].
-        Sigmoid-family distributions are computed in log space (softmax of logsigmoid), so extreme logits stay finite."""
+        Sigmoid-family distributions are computed in log space (softmax of logsigmoid), so extreme logits stay finite.
+        Inputs must be finite (the backbone's embeddings are): the ``valid`` mask only keeps statistics from non-finite
+        values at padded rows (``torch.where``); it does not sanitize activations or make backward NaN-safe."""
         B, L, d = x.shape
         k, mode = self.k, self.gate_mode
         flat = x.reshape(-1, d)
         vb = None if valid is None else valid.reshape(-1).bool()
-        if vb is not None:  # non-finite values in padded rows are zeroed BEFORE any differentiable op (finite backward)
-            flat = torch.where(~vb[:, None] & ~torch.isfinite(flat), 0.0, flat)
         fresh = ids is None
         rin = flat
         if fresh and self.jitter > 0 and self.training:
             rin = flat * (1 + self.jitter * (2 * torch.rand_like(flat) - 1))
         logits = self.router(rin).float()
         if mode == "softmax":
-            score = probs = logits.softmax(-1)
-            logp_all = logits.log_softmax(-1)
+            score = logits.softmax(-1)
             logs = None
         else:
             # Log space: raw sigmoid scores underflow to 0 for very negative logits, so every normalised quantity
             # (lb probabilities, entropy, sigmoid_norm gates) is derived from logsigmoid instead.
             logs = F.logsigmoid(logits)
             score = logits.sigmoid()
-            logp_all = logs.log_softmax(-1)  # log of the normalised scores: "probability" for lb / monitoring
-            probs = logp_all.exp()
         if not fresh:
             key, ids = ids, ids.reshape(-1, k)  # forced / reused routing: the selection bias is not applied
         else:
@@ -199,6 +196,11 @@ class MoEFFN(nn.Module):
             icounts = torch.zeros(self.n, dtype=torch.long, device=x.device).scatter_add_(0, flat_ids, vb.repeat_interleave(k).long())
             counts = icounts.float() / k
             frac = counts / nn_
+            if mode == "softmax":  # all-expert distribution: statistics branch only (not on reuse passes)
+                probs, logp_all = score, logits.log_softmax(-1)
+            else:
+                logp_all = logs.log_softmax(-1)  # log of the normalised scores: "probability" for lb / monitoring
+                probs = logp_all.exp()
             mean_p = torch.where(vb[:, None], probs, 0.0).sum(0) / nn_
             lb = self.n * (frac * mean_p).sum() if fresh else z0
             z = torch.where(vb, torch.logsumexp(logits, -1) ** 2, 0.0).sum() / nn_ if fresh else z0

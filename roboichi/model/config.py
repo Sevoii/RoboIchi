@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model configuration and named presets."""
 
+import math
 from dataclasses import asdict, dataclass
 
 
@@ -43,12 +44,17 @@ class ModelConfig:
             self.ffn_hidden = max(64, round(8 * self.d_model / 3 / 64) * 64)
         if self.moe_gate not in ("softmax", "sigmoid", "sigmoid_norm"):
             raise ValueError(f"moe_gate must be 'softmax', 'sigmoid' or 'sigmoid_norm', got {self.moe_gate!r}")
+        for name in ("moe_top_k", "moe_expert_div"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{name} must be an int, got {val!r}")
         if not 1 <= self.moe_top_k <= self.n_experts:
             raise ValueError(f"moe_top_k must be in [1, n_experts={self.n_experts}], got {self.moe_top_k}")
         if self.moe_gate == "sigmoid_norm" and self.moe_top_k < 2:
             raise ValueError("moe_gate='sigmoid_norm' requires moe_top_k >= 2: with k=1 the normalised gate is "
                              "identically 1, so the router would receive no gradient")
-        if not self.moe_route_scale > 0:
+        if not (isinstance(self.moe_route_scale, (int, float)) and not isinstance(self.moe_route_scale, bool)
+                and math.isfinite(self.moe_route_scale) and self.moe_route_scale > 0):
             raise ValueError(f"moe_route_scale must be > 0, got {self.moe_route_scale}")
         if self.moe_expert_div < 1:
             raise ValueError(f"moe_expert_div must be >= 1, got {self.moe_expert_div}")

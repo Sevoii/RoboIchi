@@ -297,14 +297,15 @@ def test_extreme_negative_logits_finite(gate, k):
     m(x, ids)  # first sight of this ids object
     o2, _, st2 = m(x, ids)  # reuse through the cache
     assert torch.isfinite(o2[valid]).all() and float(st2[2]) == 0.0
-    # gradients on the valid positions stay finite
-    xv = x.detach().clone().requires_grad_(True)  # original NaN padding kept
-    assert torch.isnan(xv[~valid]).any()
-    m.zero_grad()
-    out, _, st = m(xv, valid=valid)
-    (out[valid].pow(2).mean() + st[0] + st[1]).backward()
-    assert torch.isfinite(m.router.weight.grad).all() and torch.isfinite(xv.grad).all()
-    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in m.parameters())
+
+
+def test_config_rejects_bad_types_and_scale():
+    for bad in (dict(moe_top_k=2.0), dict(moe_top_k=True), dict(moe_expert_div=2.0), dict(moe_expert_div=True),
+                dict(moe_route_scale=float("inf")), dict(moe_route_scale=float("nan")), dict(moe_route_scale="2"),
+                dict(moe_route_scale=True)):
+        with pytest.raises(ValueError):
+            preset("tiny", **bad)
+    assert preset("tiny", moe_route_scale=2).moe_route_scale == 2
 
 
 def test_sigmoid_norm_gate_matches_log_space_reference():
