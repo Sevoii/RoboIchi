@@ -108,9 +108,12 @@ class BatchedMuon(Muon):
                     ch = idx[k:k + cap]
                     cp, cg, cb = [params[i] for i in ch], [grads[i] for i in ch], [bufs[i] for i in ch]
                     torch._foreach_lerp_(cb, cg, 1 - mom)
-                    upd = torch._foreach_lerp(cg, cb, mom) if nesterov else cb
-                    x = torch.stack(upd)
-                    del upd
+                    x = torch.empty((len(ch), *shape), dtype=dtype, device=cp[0].device)  # staged in place: no extra update list
+                    xs = list(x.unbind(0))
+                    torch._foreach_copy_(xs, cg if nesterov else cb)
+                    if nesterov:
+                        torch._foreach_lerp_(xs, cb, mom)  # grad.lerp(buf, mom)
+                    del xs
                     out = _batched_newton_schulz(x, group["ns_coefficients"], group["ns_steps"], group["eps"])
                     del x
                     torch._foreach_mul_(cp, 1 - lr * wd)
