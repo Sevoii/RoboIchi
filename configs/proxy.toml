@@ -2,17 +2,44 @@ name = "proxy"
 
 [model]
 preset = "proxy"
+moe_gate = "sigmoid_norm"   # gate_b (main architecture, 2026-12-07; docs/plans/tuning_results.md §6-9)
+moe_top_k = 4
+n_experts = 32
+moe_expert_div = 4          # routed experts at 1/4 width; the shared expert keeps full width
 
 [data]
 tokens_per_batch = 32768
 num_workers = 4  # NOTE: the worker count is part of the data-stream identity; resuming a checkpoint made with
                  # another count (older presets used 6) fails the stream guard -- pass --set data.num_workers=6 for such runs
 
+[optim]
+lr_adamw = 4e-3   # tuning §1
+lr_muon = 4e-3
+warmup_steps = 305
+
 [train]
-max_steps = 2000
-tokens_per_step = 131072
-eval_every = 250
-ckpt_every = 250
+max_steps = 3051            # 100M tokens (sweep budget)
+tokens_per_step = 32768     # tuning §2
+eval_every = 305
+ckpt_every = 3051
+compile = true
+
+
+[moe]
+balance = "bias"            # aux-loss-free balancing (Switch loss weight forced to 0)
+bias_update = 0.02
+router_optimizer = "adamw"
+router_wd = 0.0
+
+[loss]                      # aux heads x2 (tuning §3), router z-loss 1e-4
+w_z = 1e-4
+w_next_kind = 0.1
+w_next_actor = 0.04
+w_next_tile = 0.04
+w_tenpai = 0.1
+w_waits = 0.1
+w_shanten = 0.1
+w_outcome = 0.1
 
 # [system]  (defaults shown) keep the PC usable while training
 # low_priority = true
