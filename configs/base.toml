@@ -27,6 +27,7 @@ ckpt_every = 1000
 # bias_update = 1e-3     # u in b_i += u * sign(mean_load - load_i), after every optimizer step
 # jitter_steps = 0       # router-input multiplicative noise for the first N steps (0 = off)
 # jitter_eps = 0.01
-# revive_below = 0.0     # >0: expert with a smaller share over the last log window gets the busiest expert's weights
+# revive_below = 0.0     # >0: expert with a smaller slot share (fraction of top-k assignments) over the last log window gets the busiest expert's weights
 # revive_noise = 0.01
-# warn_below = 0.02      # log a warning when a per-expert token share falls below this
+# warn_below = 0.02      # warn when an expert's slot share (fraction of top-k assignments) falls below this, stated for 8
+#                        # experts (scaled by 8/n_experts); at moe_top_k=k, token coverage = k x slot share

@@ -39,6 +39,14 @@ def _ref(m, x, ids=None):
     return torch.stack(outs).view_as(x)
 
 
+def test_legacy_small_width_allowed_unless_narrowed():
+    c = ModelConfig(d_model=128, n_heads=4, n_kv_heads=2, ffn_hidden=8)  # routed width 4, legacy loop path
+    assert c.routed_hidden == 4
+    MoEFFN(c)(torch.randn(1, 4, 128))
+    with pytest.raises(ValueError):
+        ModelConfig(d_model=128, n_heads=4, n_kv_heads=2, ffn_hidden=32, moe_expert_div=4)  # explicit narrowing below 8
+
+
 def test_config_validation():
     with pytest.raises(ValueError, match="gradient"):
         preset("tiny", moe_gate="sigmoid_norm", moe_top_k=1)
@@ -156,12 +164,13 @@ def test_load_fractions_sum_to_one(gate, k):
     x = torch.randn(2, 16, D)
     valid = torch.ones(2, 16, dtype=torch.bool)
     valid[1, 8:] = False
-    _, _, (lb, z, n, assign, psum, ent, rows, gsum) = m(x, valid=valid)
+    _, _, (lb, z, n, assign, psum, ent, rows, gsum, gmax) = m(x, valid=valid)
     assert float(n) == 24
     assert float(assign.sum()) == pytest.approx(24.0, rel=1e-5)
     assert float(psum.sum()) == pytest.approx(24.0, rel=1e-4)
     assert float(rows.sum()) == 32 * k
     assert 0 < float(gsum) / 24 <= 1.0 + 1e-6 and float(lb) > 0 and float(ent) > 0
+    assert float(gsum) / 24 <= float(gmax) / 24 + 1e-6  # max gate >= mean gate
 
 
 def test_spec_counts_32_experts_k4():
@@ -233,3 +242,169 @@ def test_checkpoint_config_roundtrip():
     assert c2 == c
     m1, m2 = MoEFFN(c), MoEFFN(c2)
     m2.load_state_dict(m1.state_dict())
+
+
+GATES = [("softmax", 1), ("softmax", 2), ("sigmoid", 1), ("sigmoid", 2), ("sigmoid_norm", 2)]
+
+
+@pytest.mark.parametrize("gate,k", GATES)
+@pytest.mark.parametrize("forced", [False, True])
+def test_output_only_router_gradient(gate, k, forced):
+    """Task gradient alone (no aux losses) must reach the router for fresh and forced routing."""
+    m = _ffn(moe_gate=gate, moe_top_k=k)
+    x = torch.randn(2, 16, D)
+    ids = None
+    if forced:
+        _, ids, _ = m(x)
+        ids = ids.clone()
+        m._cache = None
+    out, _, _ = m(x, ids)
+    out.pow(2).mean().backward()
+    g = m.router.weight.grad
+    assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+
+
+def _extreme(gate, k, val=-1000.0):
+    m = _ffn(moe_gate=gate, moe_top_k=k)
+    with torch.no_grad():
+        m.router.weight.zero_()
+        m.router.weight[:, 0] = torch.linspace(0.0, 1.0, m.n)  # logits = x0 * w_e
+    x = torch.randn(2, 8, D)
+    x[..., 0] = val  # logits in [-1000, 0]: all sigmoid scores underflow for experts with small w
+    x.requires_grad_(True)
+    return m, x
+
+
+@pytest.mark.parametrize("gate,k", [("sigmoid", 1), ("sigmoid", 2), ("sigmoid_norm", 2), ("sigmoid_norm", 3)])
+def test_extreme_negative_logits_finite(gate, k):
+    m, x = _extreme(gate, k)
+    valid = torch.ones(2, 8, dtype=torch.bool)
+    valid[1, 4:] = False
+    with torch.no_grad():
+        x[1, 4:, 0] = float("nan")  # NaN at masked positions must not leak into the statistics
+    out, ids, st = m(x, valid=valid)
+    assert torch.isfinite(out[valid]).all()
+    for t in (st[0], st[1], st[2], st[3], st[4], st[5], st[7], st[8]):
+        assert torch.isfinite(t).all(), t
+    assert float(st[2]) == 12 and float(st[3].sum()) == pytest.approx(12.0, rel=1e-5)
+    # forced (selected experts all underflow: the two lowest logits) and reused routing
+    forced = torch.zeros_like(ids) + torch.arange(k)  # experts 0..k-1 have the most negative logits
+    for f in (forced, ids):
+        m._cache = None
+        out_f, _, st_f = m(x, f, valid)
+        assert torch.isfinite(out_f[valid]).all() and all(torch.isfinite(t).all() for t in st_f)
+    m._cache = None
+    m(x, ids)  # first sight of this ids object
+    o2, _, st2 = m(x, ids)  # reuse through the cache
+    assert torch.isfinite(o2[valid]).all() and float(st2[2]) == 0.0
+    # gradients on the valid positions stay finite
+    xv = x.detach().clone().requires_grad_(True)
+    xv.data[~valid] = 0.0
+    out, _, st = m(xv, valid=valid)
+    (out[valid].pow(2).mean() + st[0] + st[1]).backward()
+    assert torch.isfinite(m.router.weight.grad).all()
+
+
+def test_sigmoid_norm_gate_matches_log_space_reference():
+    m, x = _extreme("sigmoid_norm", 2)
+    x = x.detach()
+    x[..., 0] = -20.0  # moderately negative: float64 reference stays exact
+    out, ids, _ = m(x)
+    lg = m.router(x.reshape(-1, D)).double()
+    g = torch.softmax(torch.nn.functional.logsigmoid(lg).gather(1, ids.reshape(-1, 2)), -1)
+    s = lg.sigmoid().gather(1, ids.reshape(-1, 2))
+    torch.testing.assert_close(g, s / s.sum(-1, keepdim=True))
+
+
+@pytest.mark.parametrize("gate,k", [("softmax", 1), ("softmax", 2), ("sigmoid", 2), ("sigmoid_norm", 3)])
+def test_stats_match_onehot_reference(gate, k):
+    m = _ffn(moe_gate=gate, moe_top_k=k, n_experts=8)
+    x = torch.randn(3, 10, D)
+    valid = torch.rand(3, 10) > 0.3
+    _, ids, st = m(x, valid=valid)
+    oh = torch.nn.functional.one_hot(ids.reshape(-1, k), 8).float().sum(1) / k * valid.reshape(-1, 1).float()
+    torch.testing.assert_close(st[3], oh.sum(0))
+    assert float(st[2]) == float(valid.sum()) and float(st[3].sum()) == pytest.approx(float(valid.sum()), rel=1e-5)
+    probs = m.router(x.reshape(-1, D)).float()
+    probs = probs.softmax(-1) if gate == "softmax" else probs.sigmoid() / probs.sigmoid().sum(-1, keepdim=True)
+    torch.testing.assert_close(st[4], (probs * valid.reshape(-1, 1)).sum(0), atol=1e-4, rtol=1e-4)
+    lb = 8 * ((oh.sum(0) / valid.sum()) * (probs * valid.reshape(-1, 1)).sum(0) / valid.sum()).sum()
+    torch.testing.assert_close(st[0], lb, atol=1e-5, rtol=1e-5)
+
+
+def test_gate_max_stat_sigmoid_norm():
+    m = _ffn(moe_gate="sigmoid_norm", moe_top_k=3)
+    x = torch.randn(2, 8, D)
+    _, ids, st = m(x)
+    g = m.router(x.reshape(-1, D)).sigmoid().gather(1, ids.reshape(-1, 3))
+    g = g / g.sum(-1, keepdim=True)
+    assert float(st[7]) / 16 == pytest.approx(1 / 3, rel=1e-5)  # mean gate is always 1/k
+    assert float(st[8]) == pytest.approx(float(g.max(-1).values.sum()), rel=1e-4)
+    assert float(st[8]) / 16 > 1 / 3
+
+
+@pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 2)])
+def test_reuse_with_different_hidden_matches_forced_reference(gate, k):
+    m = _ffn(moe_gate=gate, moe_top_k=k)
+    x1, x2 = torch.randn(2, 12, D), torch.randn(2, 12, D)
+    _, ids, _ = m(x1)
+    out_reuse, _, st = m(x2, ids)  # cache hit: same ids object, different hidden state
+    assert float(st[2]) == 0.0
+    m._cache = None
+    out_ref, _, _ = m(x2, ids.clone())  # forced reference, fresh plan
+    torch.testing.assert_close(out_reuse, out_ref)
+    assert not torch.allclose(out_reuse, m(x1, ids)[0])
+
+
+@pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 3)])
+def test_looped_output_and_grads_match_bruteforce(gate, k):
+    """Full output and parameter gradients of the (looped) dispatch against the per-token reference."""
+    m = _ffn(moe_gate=gate, moe_top_k=k)
+    x = torch.randn(2, 10, D)
+    out, ids, _ = m(x)
+    w = torch.randn_like(out)
+    (out * w).sum().backward()
+    g1 = {n: p.grad.clone() for n, p in m.named_parameters()}
+    m.zero_grad()
+    ref = _ref(m, x, ids)
+    (ref * w).sum().backward()
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+    for n, p in m.named_parameters():
+        torch.testing.assert_close(g1[n], p.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
+@pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 4)])
+def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
+    """End-to-end (gates, routed sum, router and expert grads) grouped vs looped, with fresh and forced routing,
+    including forced ids that leave most experts with empty segments."""
+    m = _ffn(moe_gate=gate, moe_top_k=k, n_experts=8).cuda()
+    x = torch.randn(2, 32, D, device="cuda")
+    w = torch.randn(2, 32, D, device="cuda")
+    forced = (torch.arange(k, device="cuda") + 1).expand(2, 32, k)  # experts 1..k only; others empty
+    forced = forced if k > 1 else forced.reshape(2, 32)
+
+    def run(grouped, ids):
+        m.zero_grad()
+        m._cache = None
+        m._use_grouped = lambda flat: grouped
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out, out_ids, st = m(x, ids)
+        (out.float() * w).sum().backward()
+        return out.float(), out_ids, {n: p.grad.clone() if p.grad is not None else torch.zeros_like(p)
+                                      for n, p in m.named_parameters()}
+
+    for ids in (None, forced.contiguous()):
+        if ids is None:
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                m._use_grouped = lambda flat: False
+                m._cache = None
+                _, ids0, _ = m(x)
+            ids = ids0
+        oa, _, ga = run(True, ids)
+        ob, _, gb = run(False, ids)
+        torch.testing.assert_close(oa, ob, atol=5e-2, rtol=5e-2)
+        for n in ga:
+            torch.testing.assert_close(ga[n], gb[n], atol=0.5, rtol=0.1) if "experts" not in n else \
+                torch.testing.assert_close(ga[n].float().norm(), gb[n].float().norm(), atol=0.5, rtol=0.1)
+    del m._use_grouped

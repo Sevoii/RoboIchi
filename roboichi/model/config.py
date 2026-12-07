@@ -52,7 +52,9 @@ class ModelConfig:
             raise ValueError(f"moe_route_scale must be > 0, got {self.moe_route_scale}")
         if self.moe_expert_div < 1:
             raise ValueError(f"moe_expert_div must be >= 1, got {self.moe_expert_div}")
-        if self.routed_hidden < 8:
+        if self.routed_hidden < 1:
+            raise ValueError(f"routed expert width expert_hidden // moe_expert_div = {self.routed_hidden} must be >= 1")
+        if self.moe_expert_div > 1 and self.routed_hidden < 8:  # floor only for explicit narrowing; legacy widths stay valid
             raise ValueError(f"routed expert width expert_hidden // moe_expert_div = {self.routed_hidden} must be >= 8")
         if self.d_model % self.n_heads or self.n_heads % self.n_kv_heads:
             raise ValueError("d_model % n_heads and n_heads % n_kv_heads must be 0")
