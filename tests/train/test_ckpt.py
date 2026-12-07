@@ -130,7 +130,9 @@ def test_failure_during_best_publication_keeps_previous(tmp_path, monkeypatch, f
     assert not list(tmp_path.glob("*.tmp-*"))
     ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 2, {})  # retry succeeds, old generation pruned afterwards
     assert torch.equal(ckpt.load_model_weights(tmp_path)["w"], torch.zeros(2))
-    assert [p.name for p in tmp_path.glob("best_*")] == ["best_00000002"]
+    assert sorted(p.name for p in tmp_path.glob("best_*")) == ["best_00000001", "best_00000002"]  # previous kept one swap
+    ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 3, {})
+    assert sorted(p.name for p in tmp_path.glob("best_*")) == ["best_00000002", "best_00000003"]
 
 
 def test_discovery_missing_files_mixed_generations_and_order(tmp_path):
@@ -210,7 +212,7 @@ def test_oversized_array_declaration_does_not_allocate(tmp_path):
 def test_export_model(tmp_path):
     ckpt.publish_best(tmp_path, {"w": torch.ones(2)}, 5, {"a": 1})
     ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 8, {"a": 1})
-    assert [p.name for p in tmp_path.glob("best_*")] == ["best_00000008"]
+    assert sorted(p.name for p in tmp_path.glob("best_*")) == ["best_00000005", "best_00000008"]
     assert torch.equal(ckpt.load_model_weights(tmp_path)["w"], torch.zeros(2))
     assert json.loads((ckpt.resolve_best(tmp_path) / "config.json").read_text()) == {"a": 1}
 
@@ -237,3 +239,66 @@ def test_legacy_pt_error_and_converter(tmp_path):
     assert (tmp_path / "old.pt").exists()
     convert(tmp_path / "old.pt", tmp_path / "exp", export_only=True)
     assert torch.equal(ckpt.load_model_weights(tmp_path / "exp")["w"], old["model"]["w"])
+
+
+def test_reader_survives_pointer_swap_race(tmp_path, monkeypatch):
+    ckpt.publish_best(tmp_path, {"w": torch.ones(2)}, 1, {})
+    stale = ckpt.resolve_best(tmp_path)
+    ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 2, {})
+    ckpt.publish_best(tmp_path, {"w": torch.zeros(2)}, 3, {})
+    assert not stale.exists()  # pruned after two swaps
+    real, calls = ckpt.resolve_best, []
+
+    def resolve(p):
+        calls.append(1)
+        return stale if len(calls) == 1 else real(p)  # first resolution is from before the swaps
+
+    monkeypatch.setattr(ckpt, "resolve_best", resolve)
+    assert torch.equal(ckpt.load_model_weights(tmp_path)["w"], torch.zeros(2)) and len(calls) == 2
+
+
+def test_corrupt_newest_falls_back_to_older(tmp_path):
+    for s in (1, 2, 3, 4):
+        ckpt.save_checkpoint(tmp_path / f"ckpt_{s:08d}", {"w": torch.zeros(1)}, {"step": s, "t": torch.ones(1)}, s, {})
+    (tmp_path / "ckpt_00000004" / ckpt.MODEL_FILE).write_bytes(b"\x00\x01truncated")  # bad safetensors header
+    side = json.loads((tmp_path / "ckpt_00000003" / ckpt.JSON_FILE).read_text())
+    del side["meta"]["gen"]  # sidecar missing a required field
+    (tmp_path / "ckpt_00000003" / ckpt.JSON_FILE).write_text(json.dumps(side))
+    side = json.loads((tmp_path / "ckpt_00000002" / ckpt.JSON_FILE).read_text())
+    side["paths"] = {}  # tensor index mismatch
+    (tmp_path / "ckpt_00000002" / ckpt.JSON_FILE).write_text(json.dumps(side))
+    with pytest.warns(UserWarning, match="unusable"):
+        got = ckpt.list_checkpoints(tmp_path)
+    assert [p.name for p in got] == ["ckpt_00000001"]
+    (tmp_path / "ckpt_00000001" / ckpt.JSON_FILE).write_text(json.dumps({"meta": {"format": ckpt.FORMAT, "version": "2"}}))
+    with pytest.warns(UserWarning):
+        assert ckpt.list_checkpoints(tmp_path) == []
+
+
+def test_attempts_order_and_limits(tmp_path):
+    for s, a in ((5, 5), (5, 7), (5, 6), (6, 6)):
+        ckpt.save_checkpoint(tmp_path / f"ckpt_{s:08d}_{a:08d}", {"w": torch.zeros(1)}, {}, s, {}, attempts=a)
+    assert [p.name for p in ckpt.list_checkpoints(tmp_path)][-2:] == ["ckpt_00000005_00000007", "ckpt_00000006_00000006"]
+    nested = 1
+    for _ in range(ckpt.MAX_DEPTH):
+        nested = [nested]
+    with pytest.raises(ValueError, match="nested"):
+        ckpt.save_checkpoint(tmp_path / "x", {"w": torch.zeros(1)}, {"n": nested}, 0, {})
+    assert not (tmp_path / "x").exists() and not list(tmp_path.glob("x.tmp*"))
+    big = np.lib.stride_tricks.as_strided(np.zeros(1, np.uint8), shape=(ckpt.MAX_ARRAY_BYTES + 1,), strides=(0,))
+    with pytest.raises(ValueError, match="limits"):
+        ckpt.save_checkpoint(tmp_path / "y", {"w": torch.zeros(1)}, {"a": big}, 0, {})
+
+
+def test_byte_order_normalised_and_scalar_payload_typed(tmp_path):
+    be = np.arange(4, dtype=">i4")
+    ckpt.save_checkpoint(tmp_path / "c", {"w": torch.zeros(1)}, {"be": be}, 0, {})
+    got = ckpt.load_checkpoint(tmp_path / "c")[1]["be"]
+    assert np.array_equal(got, be) and got.dtype == np.dtype("int32")  # restored in native order
+    for i, bad in enumerate(({"__np__": "float32", "v": [1.0]}, {"__np__": "int32", "v": 1.5}, {"__np__": "uint8", "v": 300},
+                             {"__np__": "bool", "v": 1})):
+        sub = tmp_path / f"s{i}"
+        sub.mkdir()
+        d = _tamper(sub, lambda s, bad=bad: s["state"].update(bad=bad))
+        with pytest.raises(ValueError):
+            ckpt.load_checkpoint(d)

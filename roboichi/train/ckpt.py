@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import uuid
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +30,7 @@ from safetensors.torch import load_file, save_file
 FORMAT = "roboichi-ckpt"
 FORMAT_VERSION = "2"
 MODEL_FILE, STATE_FILE, JSON_FILE = "model.safetensors", "train_state.safetensors", "train_state.json"
-CKPT_RE, BEST_RE = re.compile(r"^ckpt_(\d+)$"), re.compile(r"^best_(\d+)$")
+CKPT_RE, BEST_RE = re.compile(r"^ckpt_(\d+)(?:_(\d+))?$"), re.compile(r"^best_(\d+)$")
 BEST_POINTER = "best.json"
 MAX_JSON_BYTES, MAX_DEPTH, MAX_ARRAY_BYTES = 256 << 20, 64, 64 << 20
 NP_DTYPES = {"bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64"}
@@ -89,8 +90,12 @@ def _float(x):
     return {"__f__": "nan" if math.isnan(x) else ("inf" if x > 0 else "-inf")} if not math.isfinite(x) else x
 
 
-def split(obj, path, tensors, paths):
-    """JSON-able copy of obj; tensors move into ``tensors`` under opaque ids (``paths`` maps id -> readable path)."""
+def split(obj, path, tensors, paths, depth=0):
+    """JSON-able copy of obj; tensors move into ``tensors`` under opaque ids (``paths`` maps id -> readable path).
+    Enforces the reader's limits (nesting depth, array size) so nothing is written that cannot be read back."""
+    if depth > MAX_DEPTH - 8:
+        raise ValueError(f"checkpoint state nested too deeply at {path!r}")
+    depth += 1
     if isinstance(obj, torch.Tensor):
         tid = f"t{len(tensors)}"
         tensors[tid], paths[tid] = obj, path
@@ -98,6 +103,9 @@ def split(obj, path, tensors, paths):
     if isinstance(obj, np.ndarray):
         if obj.dtype.name not in NP_DTYPES:
             raise TypeError(f"unsupported ndarray dtype {obj.dtype} at {path!r}")
+        if obj.nbytes > MAX_ARRAY_BYTES or obj.ndim > 8:
+            raise ValueError(f"ndarray at {path!r} exceeds the checkpoint limits ({obj.nbytes} bytes, ndim {obj.ndim})")
+        # byte order is normalised: stored little-endian, restored in native order
         a = np.ascontiguousarray(obj).astype(obj.dtype.newbyteorder("<"), copy=False)
         return {"__nd__": obj.dtype.name, "shape": list(obj.shape), "b64": base64.b64encode(a.tobytes()).decode()}
     if isinstance(obj, np.generic):
@@ -106,13 +114,13 @@ def split(obj, path, tensors, paths):
         v = obj.item()
         return {"__np__": obj.dtype.name, "v": _float(v) if isinstance(v, float) else v}
     if isinstance(obj, tuple):
-        return {"__tuple__": [split(v, f"{path}.{i}", tensors, paths) for i, v in enumerate(obj)]}
+        return {"__tuple__": [split(v, f"{path}.{i}", tensors, paths, depth) for i, v in enumerate(obj)]}
     if isinstance(obj, list):
-        return [split(v, f"{path}.{i}", tensors, paths) for i, v in enumerate(obj)]
+        return [split(v, f"{path}.{i}", tensors, paths, depth) for i, v in enumerate(obj)]
     if isinstance(obj, dict):
         if all(isinstance(k, str) and not k.startswith("__") for k in obj):
-            return {k: split(v, f"{path}.{k}", tensors, paths) for k, v in obj.items()}
-        return {"__dict__": [[split(k, f"{path}.<key{i}>", tensors, paths), split(v, f"{path}.{k}", tensors, paths)]
+            return {k: split(v, f"{path}.{k}", tensors, paths, depth) for k, v in obj.items()}
+        return {"__dict__": [[split(k, f"{path}.<key{i}>", tensors, paths, depth), split(v, f"{path}.{k}", tensors, paths, depth)]
                              for i, (k, v) in enumerate(obj.items())]}
     if isinstance(obj, float):
         return _float(obj)
@@ -174,13 +182,19 @@ def join(obj, tensors, depth=0):
             _bad("array data does not match shape")
         return np.frombuffer(raw, dtype=dtype).astype(np.dtype(dt)).reshape(shape)
     if tag == "__np__" and set(obj) == {"__np__", "v"} and obj["__np__"] in NP_DTYPES:
-        return np.dtype(obj["__np__"]).type(join(obj["v"], tensors, d))
+        dt, v = np.dtype(obj["__np__"]), join(obj["v"], tensors, d)
+        ok = {"b": bool, "i": int, "u": int, "f": float}[dt.kind]
+        if type(v) is not ok and not (dt.kind == "f" and type(v) is int):
+            _bad(f"numpy scalar payload {type(v).__name__} does not fit {dt}")
+        if dt.kind in "iu" and not (np.iinfo(dt).min <= v <= np.iinfo(dt).max):
+            _bad("numpy integer out of range")
+        return dt.type(v)
     _bad(f"unknown tag {tag!r}")
 
 
 # ---- writing ----------------------------------------------------------------------------------------------------
-def _meta(kind, step, gen, cfg):
-    return {"format": kind, "version": FORMAT_VERSION, "step": str(step), "gen": gen, "config_sha256": config_hash(cfg)}
+def _meta(kind, step, gen, cfg, attempts=0):
+    return {"format": kind, "version": FORMAT_VERSION, "step": str(step), "attempts": str(attempts), "gen": gen, "config_sha256": config_hash(cfg)}
 
 
 def _tmp_name(final):
@@ -213,13 +227,13 @@ def clean_tmp(run_dir):
             shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
 
-def save_checkpoint(final, model_sd, state, step, cfg):
+def save_checkpoint(final, model_sd, state, step, cfg, attempts=0):
     """Publish a new immutable checkpoint dir ``final`` (must not be an existing complete checkpoint)."""
     final = Path(final)
     if final.exists():
         raise FileExistsError(f"{final} already exists; checkpoints are never replaced in place")
     gen = uuid.uuid4().hex
-    meta = _meta(FORMAT, step, gen, cfg)
+    meta = _meta(FORMAT, step, gen, cfg, attempts)
     tmp = _tmp_name(final)
     tmp.mkdir(parents=True)
     try:
@@ -227,8 +241,11 @@ def save_checkpoint(final, model_sd, state, step, cfg):
         tensors, paths = {}, {}
         js = split(state, "state", tensors, paths)
         save_file(unshare(tensors), tmp / STATE_FILE, metadata=meta)
-        side = {"meta": {k: meta[k] for k in ("format", "version", "step", "gen")}, "paths": paths, "state": js}
-        (tmp / JSON_FILE).write_text(json.dumps(side, allow_nan=False))
+        side = {"meta": {k: meta[k] for k in ("format", "version", "step", "attempts", "gen")}, "paths": paths, "state": js}
+        text = json.dumps(side, allow_nan=False)
+        if len(text) > MAX_JSON_BYTES:
+            raise ValueError("checkpoint sidecar exceeds the size limit")
+        (tmp / JSON_FILE).write_text(text)
         _publish(tmp, final)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -255,16 +272,33 @@ def export_model(final, model_sd, step, cfg):
 
 
 def publish_best(run_dir, model_sd, step, cfg):
-    """New ``best_<step>/`` generation, then atomically repoint ``best.json``; older generations are pruned after."""
+    """New ``best_<step>/`` generation, then atomically repoint ``best.json``. The previous generation is kept for one
+    more swap (readers that already resolved it can still open it); older ones are pruned after publication."""
     run_dir = Path(run_dir)
     name = f"best_{step:08d}"
+    prev = best_name(run_dir)
     if not (run_dir / name).exists():
         export_model(run_dir / name, model_sd, step, cfg)
     _atomic_write_text(run_dir / BEST_POINTER, json.dumps({"dir": name, "step": step}))
+    keep = {name, prev}
     for p in run_dir.iterdir():
-        if p.is_dir() and BEST_RE.match(p.name) and p.name != name:
+        if p.is_dir() and BEST_RE.match(p.name) and p.name not in keep:
             shutil.rmtree(p, ignore_errors=True)
     return run_dir / name
+
+
+def best_name(run_dir):
+    """Directory name the pointer selects, or None if absent/unreadable."""
+    try:
+        name = json.loads((Path(run_dir) / BEST_POINTER).read_text())["dir"]
+        return name if isinstance(name, str) and BEST_RE.match(name) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def best_step(run_dir):
+    n = best_name(run_dir)
+    return int(BEST_RE.match(n).group(1)) if n else None
 
 
 def resolve_best(run_dir):
@@ -277,13 +311,8 @@ def resolve_best(run_dir):
 
 
 # ---- discovery / reading ----------------------------------------------------------------------------------------
-def _header(path):
-    with safe_open(path, "pt") as f:
-        return f.metadata() or {}
-
-
-def read_meta(p):
-    """Meta of a complete, consistent checkpoint dir (all three files, one generation); ValueError otherwise."""
+def _read_sidecar(p):
+    """Parsed, schema-checked sidecar of a checkpoint dir (the same object is later used for restoring)."""
     p = Path(p)
     for f in (MODEL_FILE, STATE_FILE, JSON_FILE):
         if not (p / f).is_file():
@@ -292,33 +321,65 @@ def read_meta(p):
         raise ValueError(f"{p}: sidecar too large")
     try:
         side = json.loads((p / JSON_FILE).read_text(), parse_constant=lambda c: _bad(f"non-JSON constant {c}"))
-        meta = side["meta"]
-    except (ValueError, KeyError, TypeError) as e:
+    except ValueError as e:
         raise ValueError(f"{p}: unreadable sidecar ({e})") from e
-    if not isinstance(meta, dict) or meta.get("format") != FORMAT or meta.get("version") != FORMAT_VERSION:
+    if not isinstance(side, dict) or not isinstance(side.get("meta"), dict) or "state" not in side \
+            or not isinstance(side.get("paths"), dict):
+        raise ValueError(f"{p}: malformed sidecar (needs meta, paths, state)")
+    meta = side["meta"]
+    if meta.get("format") != FORMAT or meta.get("version") != FORMAT_VERSION:
         raise ValueError(f"{p}: unsupported checkpoint format/version {meta!r}")
-    for f in (MODEL_FILE, STATE_FILE):
-        h = _header(p / f)
-        for k in ("format", "version", "step", "gen"):
-            if h.get(k) != str(meta[k]):
-                raise ValueError(f"{p}: {f} {k}={h.get(k)!r} does not match sidecar {meta[k]!r} (mixed generations)")
+    for k in ("step", "attempts", "gen"):
+        if not isinstance(meta.get(k), str) or (k != "gen" and not meta[k].isdigit()):
+            raise ValueError(f"{p}: sidecar meta.{k} missing or malformed")
     m = CKPT_RE.match(p.name)
     if m and int(m.group(1)) != int(meta["step"]):
         raise ValueError(f"{p}: directory step does not match saved step {meta['step']}")
+    return side
+
+
+def _check_headers(p, meta, state_header_meta, model_header_meta, state_keys):
+    for f, h in ((MODEL_FILE, model_header_meta), (STATE_FILE, state_header_meta)):
+        for k in ("format", "version", "step", "attempts", "gen"):
+            if (h or {}).get(k) != str(meta[k]):
+                raise ValueError(f"{p}: {f} {k}={(h or {}).get(k)!r} does not match sidecar {meta[k]!r} (mixed generations)")
+
+
+def read_meta(p):
+    """Meta of a complete, consistent checkpoint dir (all three files, one generation, tensor index matches).
+    Raises ValueError for any form of corruption (truncated files, bad headers, malformed sidecar)."""
+    p = Path(p)
+    try:
+        side = _read_sidecar(p)
+        meta = side["meta"]
+        with safe_open(p / MODEL_FILE, "pt") as fm, safe_open(p / STATE_FILE, "pt") as fs:
+            _check_headers(p, meta, fs.metadata(), fm.metadata(), None)
+            if set(fs.keys()) != set(side["paths"]):
+                raise ValueError(f"{p}: tensor index does not match {STATE_FILE}")
+    except ValueError:
+        raise
+    except Exception as e:  # SafetensorError, OSError, KeyError, ...
+        raise ValueError(f"{p}: unreadable checkpoint ({type(e).__name__}: {e})") from e
     return meta
 
 
+def ckpt_order(p):
+    m = CKPT_RE.match(Path(p).name)
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
 def list_checkpoints(run_dir):
-    """Complete, consistent ``ckpt_<int>`` dirs sorted by numeric step."""
+    """Complete, consistent ``ckpt_<step>[_<attempts>]`` dirs sorted by (step, attempts); damaged ones are skipped
+    with a warning, so a bad newest checkpoint falls back to the next older valid one."""
     out = []
     for p in Path(run_dir).glob("ckpt_*"):
-        m = CKPT_RE.match(p.name)
-        if m and p.is_dir():
+        if CKPT_RE.match(p.name) and p.is_dir():
             try:
-                read_meta(p)
-            except (ValueError, OSError):
+                meta = read_meta(p)
+            except (ValueError, OSError) as e:
+                warnings.warn(f"skipping unusable checkpoint: {e}")
                 continue
-            out.append((int(m.group(1)), p))
+            out.append(((int(meta["step"]), int(meta["attempts"])), p))
     return [p for _, p in sorted(out)]
 
 
@@ -332,11 +393,16 @@ def legacy_error(p):
 
 
 def load_model_weights(path):
-    """state_dict from a checkpoint dir, an export dir, a run dir with best.json, or a model.safetensors file."""
+    """state_dict from a checkpoint dir, an export dir, a run dir with best.json, or a model.safetensors file.
+    If the best pointer moves and its old target disappears mid-read, resolution is retried."""
     p = Path(path)
-    if p.is_dir() and (p / BEST_POINTER).exists():
-        p = resolve_best(p)
-    return load_file(p / MODEL_FILE if p.is_dir() else p)
+    for attempt in range(3):
+        q = resolve_best(p) if p.is_dir() and (p / BEST_POINTER).exists() else p
+        try:
+            return load_file(q / MODEL_FILE if q.is_dir() else q)
+        except FileNotFoundError:
+            if q is p or attempt == 2:
+                raise
 
 
 def load_checkpoint(path):
@@ -344,10 +410,17 @@ def load_checkpoint(path):
     p = Path(path)
     if p.is_file() or p.suffix in (".pt", ".pth"):
         raise legacy_error(p)
-    read_meta(p)
-    side = json.loads((p / JSON_FILE).read_text())
-    tensors = load_file(p / STATE_FILE)
-    paths = side.get("paths")
-    if not isinstance(paths, dict) or set(paths) != set(tensors):
-        _bad("tensor index does not match train_state.safetensors")
-    return load_file(p / MODEL_FILE), join(side["state"], tensors)
+    try:
+        side = _read_sidecar(p)
+        meta = side["meta"]
+        with safe_open(p / MODEL_FILE, "pt") as fm, safe_open(p / STATE_FILE, "pt") as fs:
+            _check_headers(p, meta, fs.metadata(), fm.metadata(), None)  # headers of the very files being read
+            if set(fs.keys()) != set(side["paths"]):
+                raise ValueError(f"{p}: tensor index does not match {STATE_FILE}")
+            tensors = {k: fs.get_tensor(k) for k in fs.keys()}
+            model = {k: fm.get_tensor(k) for k in fm.keys()}
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"{p}: unreadable checkpoint ({type(e).__name__}: {e})") from e
+    return model, join(side["state"], tensors)

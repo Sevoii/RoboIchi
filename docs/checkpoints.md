@@ -3,7 +3,7 @@
 Implemented in `roboichi/train/ckpt.py`; the trainer writes only this format. Scope: all checkpoints and the bench cache (a separate `pickle.load` for a lookup table in `shanten_calcs/` is unrelated).
 
 ## Layout
-- **Training checkpoint** `runs/<name>/ckpt_<step>/`, an immutable generation:
+- **Training checkpoint** `runs/<name>/ckpt_<step>_<attempts>/`, an immutable generation (a skipped attempt at the same step gets its own generation; the dir name `ckpt_<step>` is also accepted):
   - `model.safetensors`: model state_dict (any keys, 3-D params, persistent buffers such as `route_bias`).
   - `train_state.safetensors`: every other tensor under opaque ids `t0, t1, ...`.
   - `train_state.json`: `{"meta": {format, version, step, gen}, "paths": {id: readable path}, "state": ...}`. Strict JSON (`allow_nan=False`): non-finite floats, tuples, ndarrays (base64, dtype whitelist), numpy scalars (dtype kept) and non-string dict keys are tagged. Tensors are referenced by id, so keys cannot collide.
@@ -12,12 +12,17 @@ Implemented in `roboichi/train/ckpt.py`; the trainer writes only this format. Sc
 - **Inference export**: `runs/<name>/best_<step>/` (`model.safetensors` + `config.json`) selected by the pointer `runs/<name>/best.json`. `ckpt.load_model_weights(path)` accepts the run dir, an export dir, a checkpoint dir or a file.
 
 ## Publication and discovery
-- Nothing is replaced in place. A new generation is written to `<name>.tmp-<id>`, files fsynced, the dir renamed, the parent fsynced (best-effort; directory fsync is skipped on Windows). `best.json` is swapped via tmp + `os.replace`. Old generations are pruned only after the new one is published (`train.keep_last` checkpoints; only the pointed best). Saving twice at one step keeps the first generation.
-- Discovery requires the exact name `ckpt_<int>`, all three files and a consistent generation; sorted by numeric step; only such checkpoints are pruned. Leftover `.tmp-*` dirs are removed at the next save.
+- Nothing is replaced in place. A new generation is written to `<name>.tmp-<id>`, files fsynced, the dir renamed, the parent fsynced (best-effort; directory fsync is skipped on Windows). `best.json` is swapped via tmp + `os.replace`. Old generations are pruned only after the new one is published (`train.keep_last` checkpoints; for best exports the current and the previous generation are kept, and `load_model_weights` retries pointer resolution if a reader races a swap). Saving twice at the same (step, attempts) keeps the first generation.
+- Discovery requires the exact name `ckpt_<int>`, all three files and a consistent generation; sorted by (step, attempts); only such checkpoints are pruned. A damaged candidate (truncated safetensors, malformed sidecar, tensor index mismatch) is skipped with a warning and the next older valid checkpoint is used. Leftover `.tmp-*` dirs are removed at the next save.
 - `--resume` fails (before writing any run metadata) if the run has only legacy `ckpt_*.pt` files, or no complete checkpoint.
 
 ## Exact-resume contract
-Saved: model, optimizers, schedulers, scaler, step/epoch/batch offset, attempts (legacy: = step), best_val, RNG (python/numpy/torch/cuda), revival window, config. The loader requires matching data-stream settings, routing config and `train.max_steps`, `optim.{schedule,warmup_steps,min_lr_ratio,decay_frac,muon_impl}`; otherwise it raises. `--allow-config-change` (`Trainer.load(..., allow_config_change=True)`) overrides and prints what changed. CUDA RNG and an enabled fp16 scaler are saved but not exercised by CPU tests.
+Saved: model, optimizers, schedulers, scaler, step/epoch/batch offset, attempts (legacy: = step), best_val and `best_step`, RNG (python/numpy/torch/cuda), revival window, config.
+- The loader requires matching data-stream settings and routing config, plus these update-affecting settings: `train.max_steps`, `train.amp`, `optim.{schedule, warmup_steps, min_lr_ratio, decay_frac, muon_impl, grad_clip, lr_adamw, lr_muon, wd_adamw, wd_muon, betas, muon_momentum}`, `moe.{revive_below, revive_noise, bias_update, jitter_steps, jitter_eps}` and the whole `loss` section. A legacy checkpoint without `optim.muon_impl` counts as `"torch"`. Mismatch raises; `--allow-config-change` (`Trainer.load(..., allow_config_change=True)`) overrides and prints what changed.
+- Not checked: logging/eval/checkpoint cadence, `keep_last`, `system.*`, `compile`, `device`.
+- Best export: a best save records `best_step` in the checkpoint before the export is published. If the process dies in between, `load` re-publishes the export from the restored model (when `best_step` equals the checkpoint step), otherwise warns that the export is stale.
+- CUDA RNG and an enabled fp16 scaler are saved but not exercised by CPU tests.
+- Codec limits are enforced on save as well as load (nesting depth, array bytes, sidecar size). ndarrays are stored little-endian and restored in native byte order (dtype/values preserved, byte order normalised). NumPy scalar payloads must match their dtype.
 
 ## Legacy and tools
 - `python scripts/convert_ckpt.py old.pt out_dir [--export-only]`: the only unpickling code (trusted local files). `out_dir` must not exist; to resume use `<run_dir>/ckpt_<step:08d>`.

@@ -57,7 +57,7 @@ def test_best_export_via_trainer(tmp_path, small_batches):
     t.save(best=True)
     w = ckpt.load_model_weights(t.run_dir)
     assert set(w) == set(t.model.state_dict())
-    assert [p.name for p in t.run_dir.glob("best_*")] == ["best_00000002"]
+    assert sorted(p.name for p in t.run_dir.glob("best_*")) == ["best_00000001", "best_00000002"]
     assert json.loads((ckpt.resolve_best(t.run_dir) / "config.json").read_text())["model"] == t.cfg["model"]
 
 
@@ -126,3 +126,67 @@ def test_cli_resume_legacy_only_fails_before_writing(tmp_path):
     with pytest.raises(SystemExit, match="no complete checkpoint"):
         main(["--name", "nothing", *args[2:]])
     assert not (tmp_path / "runs" / "nothing").exists()
+
+
+def test_same_step_skipped_attempt_then_save_resumes_latest(tmp_path, small_batches, monkeypatch):
+    cfg = _cfg()
+    a = _mk(cfg, "a", tmp_path, small_batches)
+    a.train_step()
+    p1 = a.save()
+    real = torch.nn.utils.clip_grad_norm_
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *x, **k: torch.tensor(float("inf")))
+    a.train_step()  # skipped: step unchanged, attempts/RNG/batch position advance
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", real)
+    p2 = a.save()
+    assert p1 != p2 and a.latest() == p2
+    b = _mk(cfg, "b", tmp_path, small_batches)
+    b.load(a.latest())
+    assert (b.step, b.attempts, b._skip) == (a.step, a.attempts, a.batch_in_epoch) and b.attempts == 2
+
+
+def test_failed_best_export_is_redone_on_resume(tmp_path, small_batches, monkeypatch):
+    cfg = _cfg()
+    a = _mk(cfg, "a", tmp_path, small_batches)
+    a.train_step()
+    a.save(best=True)
+    a.train_step()
+    real = ckpt._replace
+
+    def flaky(src, dst):
+        if str(dst).endswith(ckpt.BEST_POINTER):
+            raise RuntimeError("crash at pointer swap")
+        return real(src, dst)
+
+    monkeypatch.setattr(ckpt, "_replace", flaky)
+    with pytest.raises(RuntimeError):
+        a.save(best=True)  # checkpoint (with best_step=2) is published, the export is not
+    monkeypatch.setattr(ckpt, "_replace", real)
+    assert ckpt.best_step(a.run_dir) == 1
+    b = _mk(cfg, "a", tmp_path, small_batches)  # same run dir: resume
+    b.load(b.latest())
+    assert ckpt.best_step(b.run_dir) == 2
+    w = ckpt.load_model_weights(b.run_dir)
+    assert all(torch.equal(w[k], v) for k, v in b.model.state_dict().items())
+
+
+@pytest.mark.parametrize("extra", ["train.amp=\"bf16\"", "optim.grad_clip=0.5", "moe.revive_below=0.05",
+                                   "loss.w_z=0.5", "optim.lr_adamw=0.002"])
+def test_resume_requires_update_affecting_settings(tmp_path, small_batches, extra):
+    ck = _mk(_cfg(), "a", tmp_path, small_batches).save()
+    with pytest.raises(ValueError, match="cannot resume exactly"):
+        _mk(_cfg(extra), "b", tmp_path, small_batches).load(ck)
+    _mk(_cfg(extra), "c", tmp_path, small_batches).load(ck, allow_config_change=True)
+
+
+def test_legacy_checkpoint_without_muon_impl_means_torch(tmp_path, small_batches):
+    import shutil
+    ck = _mk(_cfg(), "a", tmp_path, small_batches).save()
+    old = tmp_path / "old"
+    shutil.copytree(ck, old)
+    f = old / "train_state.json"
+    s = json.loads(f.read_text())
+    s["state"]["config"]["optim"].pop("muon_impl")
+    f.write_text(json.dumps(s))
+    with pytest.raises(ValueError, match="muon_impl"):  # current default is batched
+        _mk(_cfg(), "b", tmp_path, small_batches).load(old)
+    _mk(_cfg("optim.muon_impl=\"torch\""), "c", tmp_path, small_batches).load(old)

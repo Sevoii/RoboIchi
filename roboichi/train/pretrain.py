@@ -297,6 +297,7 @@ class Trainer:
         d = cfg["data"]
         self.step = self.epoch = self.batch_in_epoch = self.attempts = 0
         self.best_val = float("inf")
+        self.best_step = None  # step of the model in the best export
         self._skip = 0
         self._index_id = None
         self.train_factory = train_factory
@@ -559,19 +560,21 @@ class Trainer:
         return {"opt": {k: v.state_dict() for k, v in self.opts.items()},
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
-                "best_val": self.best_val, "attempts": self.attempts, "rng": rng_state(), "config": self.cfg,
+                "best_val": self.best_val, "best_step": self.best_step, "attempts": self.attempts, "rng": rng_state(), "config": self.cfg,
                 "index": self.index_identity(),
                 # pending revival/warning window (only needed for resume equivalence when revival is on)
                 "moe_window": ([w.cpu() for w in self._win] if self._win is not None and self.cfg["moe"]["revive_below"] > 0
                                else None)}
 
     def save(self, best=False):
-        path = self.run_dir / f"ckpt_{self.step:08d}"
+        path = self.run_dir / f"ckpt_{self.step:08d}_{self.attempts:08d}"  # (step, attempts) identifies the state
         ckptio.clean_tmp(self.run_dir)
+        if best:
+            self.best_step = self.step  # recorded in the checkpoint so a failed export is redone on resume
         if path not in self.checkpoints():  # same step already saved: keep that immutable generation
             if path.exists():
                 shutil.rmtree(path)  # incomplete / unrecognised leftover with this name
-            ckptio.save_checkpoint(path, self.model.state_dict(), self.state(), self.step, self.cfg)
+            ckptio.save_checkpoint(path, self.model.state_dict(), self.state(), self.step, self.cfg, attempts=self.attempts)
         if best:
             ckptio.publish_best(self.run_dir, self.model.state_dict(), self.step, self.cfg)
         for old in self.checkpoints()[:-self.cfg["train"]["keep_last"]]:  # only after the new one is published
@@ -614,12 +617,27 @@ class Trainer:
             raise ValueError("cannot resume: routing config changed: " + "; ".join(bad))
 
     # Settings that must match for an exact continuation (the LR lambda is rebuilt from the *current* config).
-    EXACT_KEYS = {"train": ("max_steps",), "optim": ("schedule", "warmup_steps", "min_lr_ratio", "decay_frac", "muon_impl")}
+    # Settings that must match for an exact continuation: the LR lambda is rebuilt from the *current* config, and the
+    # rest change the next update (precision/scaler, loss, clipping, bias/revival handling, optimizer implementation).
+    # Out of scope (free to change): logging/eval/ckpt cadence, keep_last, system limits, compile, device.
+    EXACT_KEYS = {"train": ("max_steps", "amp"),
+                  "optim": ("schedule", "warmup_steps", "min_lr_ratio", "decay_frac", "muon_impl", "grad_clip",
+                            "lr_adamw", "lr_muon", "wd_adamw", "wd_muon", "betas", "muon_momentum"),
+                  "moe": ("revive_below", "revive_noise", "bias_update", "jitter_steps", "jitter_eps"),
+                  "loss": None}  # None = whole section
+    LEGACY_DEFAULTS = {("optim", "muon_impl"): "torch"}  # checkpoints from before the batched implementation
 
     def check_exact_config(self, saved, allow):
-        diff = [f"{sec}.{k}: saved {saved[sec][k]!r} != current {self.cfg[sec][k]!r}"
-                for sec, keys in self.EXACT_KEYS.items() for k in keys
-                if k in saved.get(sec, {}) and saved[sec][k] != self.cfg[sec][k]]
+        diff = []
+        for sec, keys in self.EXACT_KEYS.items():
+            if keys is None:
+                if saved.get(sec, {}) != self.cfg[sec]:
+                    diff.append(f"{sec}: saved {saved.get(sec, {})!r} != current {self.cfg[sec]!r}")
+                continue
+            for k in keys:
+                have = saved.get(sec, {}).get(k, self.LEGACY_DEFAULTS.get((sec, k), None))
+                if have is not None and have != self.cfg[sec][k]:
+                    diff.append(f"{sec}.{k}: saved {have!r} != current {self.cfg[sec][k]!r}")
         if diff and not allow:
             raise ValueError("cannot resume exactly: " + "; ".join(diff) + " (pass allow_config_change / "
                              "--allow-config-change to continue anyway)")
@@ -639,11 +657,25 @@ class Trainer:
         self.scaler.load_state_dict(s["scaler"])
         self.step, self.epoch, self.best_val = s["step"], s["epoch"], s["best_val"]
         self._skip = s["batch_in_epoch"]
+        self.best_step = s.get("best_step")
         self.attempts = s.get("attempts", s["step"])  # legacy checkpoints: assume no skipped attempts
         w = s.get("moe_window")  # absent in older checkpoints
         self._win = list(w) if w is not None else None
         self.stream = None
         set_rng_state(s["rng"])
+        self.reconcile_best()
+
+    def reconcile_best(self):
+        """A crash between the checkpoint and the best-export publication leaves best_val ahead of the export:
+        the checkpoint's model *is* that best model, so re-export it."""
+        if self.best_step is None or ckptio.best_step(self.run_dir) == self.best_step:
+            return
+        if self.best_step == self.step:
+            print(f"re-publishing best export for step {self.step}", flush=True)
+            ckptio.publish_best(self.run_dir, self.model.state_dict(), self.step, self.cfg)
+        elif (ckptio.best_step(self.run_dir) or -1) < self.best_step:
+            warnings.warn(f"best export is stale/missing (have {ckptio.best_step(self.run_dir)}, expected step "
+                          f"{self.best_step}) and its model is not recoverable from this checkpoint")
 
     # ---- loop -----------------------------------------------------------------------------------------------
     def log(self, rec):
