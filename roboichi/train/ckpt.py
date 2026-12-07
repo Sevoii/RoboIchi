@@ -420,6 +420,16 @@ def load_model_weights(path):
                 raise
 
 
+def read_saved_config(path):
+    """The trainer config stored in a training checkpoint dir's ``train_state.json`` (``state["config"]``), read without
+    materialising any tensor (optimizer state stays on disk). The config holds no tensors."""
+    side = _read_sidecar(Path(path))
+    state = side["state"]
+    if not isinstance(state, dict) or "config" not in state:
+        raise ValueError(f"{path}: checkpoint state has no saved config")
+    return join(state["config"], {})
+
+
 def load_checkpoint(path):
     """(model_state_dict, state) from a checkpoint directory, verified complete and of one generation."""
     p = Path(path)

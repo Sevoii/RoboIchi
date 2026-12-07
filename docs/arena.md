@@ -12,8 +12,9 @@ python -m roboichi.agents.head_to_head --ours runs/<name> --games 4000 --format 
        [--opponent mortal|random|ours:<ckpt2>] [--seed 0] [--slots 256] [--batch-size 64] [--amp bf16] [--sample]
 ```
 `--ours` = run dir (best export), export dir, `ckpt_*` dir or `model.safetensors`; the `ModelConfig` is rebuilt from
-the neighbouring `config.json` (trainer config: `model` preset + overrides + `moe.balance`; for a `ckpt_*` dir the run
-dir's `config.json`). Output: `report.json` (arguments, per-agent stats with CIs, paired differences, throughput,
+the checkpoint's own config: a run dir resolves `best.json` once and uses that export dir's `model.safetensors` +
+`config.json`; a training `ckpt_*` dir uses the config saved in its own `train_state.json` (read without the optimizer
+tensors), never the run-level `config.json`, which may have changed since. Output: `report.json` (arguments, per-agent stats with CIs, paired differences, throughput,
 agent counters) and `report.md`. Mortal is built with its defaults (`weights_dir=None`, fp32, greedy, agari guard).
 
 ```python
@@ -74,12 +75,16 @@ Per agent over all its (game, seat) instances: average rank (1-4), rank distribu
 rate), average placement points (default Houou +90/+45/0/-135), average score minus 25000 (engine final scores, riichi
 sticks included, no uma/oka), and an approximate **stable dan**.
 
-* Stable dan (approximation): `dan = 7 + ((90 p1 + 45 p2) / p4 - 135) / 30`, i.e. the dan where the expected Houou point
-  change is zero when the 4th-place penalty grows by 30 per dan above 7-dan (135, 165, 195, ...). It ignores promotion
-  thresholds and the Tenhou rating terms and assumes Houou-table opponents, so use it as a comparable strength
-  index (relative to Mortal in the same match), not as a real Tenhou rating.
+* Stable dan (approximation): `dan = 7 + ((90 p1 + 45 p2) / p4 - 135) / 15`, the dan where the expected Houou point
+  change is zero, with Tenhou's 4th-place penalty 135 / 150 / 165 / 180 for 7 / 8 / 9 / 10 dan (slope 15 per dan). The
+  table only covers 7-10 dan: values outside (below 7, above 10, or `inf` when there is no 4th place) are linear
+  extrapolation and only a monotone index. It ignores promotion thresholds and assumes Houou-table opponents, so use it
+  as a comparable strength index (relative to Mortal in the same match), not as a real Tenhou rating.
 * Bootstrap: each wall gives one vector of per-instance means (equal number of instances per wall, so the mean of the
-  walls = the mean over games). 2000 resamples of the walls, percentile 95% CI. `diff["a - b"]` = bootstrap of the
+  walls = the mean over games). 2000 resamples of the walls, percentile 95% CI (nearest-rank for stable dan, keeping resamples without 4th places: an unbounded upper end is
+  reported as unbounded, a resample with an undefined value makes the interval unavailable). With **one wall** there
+  is no interval and nothing is marked significant. `report.json` is strict JSON (`NaN` / `inf` -> `null`,
+  `allow_nan=False`). `diff["a - b"]` = bootstrap of the
   per-wall difference (paired). Significance = CI excludes 0.
 * `required_walls(sigma, half_width)` = `ceil((1.96 sigma / half_width)^2)`.
 
@@ -117,3 +122,14 @@ rows, 1204 forward batches of ~10 sequences of ~1000 tokens; 99.9% of the agent 
 export is 0.5 s), 0.13 games/s. Random-vs-random on the same machine (2 VecEnv threads) runs ~52 games/s, so the env
 is not the limit. The GPU should be far faster; increase `--slots` so each poll carries large batches (the number
 of model rows per poll is ~ slots x seats of ours). Mortal on CPU is slower still.
+
+## Reproducibility of sampled play
+
+Greedy play is deterministic. With `--sample`, each agent draws from one CPU generator in poll / batch order, so a
+sampled run reproduces only for the same schedule (slot count, wall list, agents, device); changing `--slots` or the
+schedule changes which rows share a poll and therefore the draws. Sampled ids are kept on the CPU.
+
+## Runner checks
+
+`play_match` rejects non-integer (float, bool) answers and ids outside `-1, 0..63` before narrowing to int16, then
+checks ownership (exactly one agent per row) and the engine mask. `on_poll(poll, actions)` receives a read-only copy.

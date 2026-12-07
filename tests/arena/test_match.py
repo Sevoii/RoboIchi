@@ -11,7 +11,8 @@ pytest.importorskip("riichienv_ext")
 torch = pytest.importorskip("torch")
 
 from roboichi.arena import (PollRandomAgent, default_env_factory, make_seating, match_stats, play_match,  # noqa: E402
-                            required_walls, stable_dan)
+                            format_markdown, required_walls, stable_dan)
+from roboichi.arena.stats import json_safe
 from roboichi.arena.model_agent import ModelAgent, model_config_from_json  # noqa: E402
 from roboichi.arena.stats import group_features  # noqa: E402
 from roboichi.model.config import preset  # noqa: E402
@@ -214,3 +215,228 @@ def test_stable_dan_and_required_walls():
     assert float(stable_dan(0.25, 0.25, 0.25)) == pytest.approx(7.0)
     assert stable_dan(0.3, 0.3, 0.1) > stable_dan(0.25, 0.25, 0.25) > stable_dan(0.2, 0.2, 0.35)
     assert required_walls(1.0, 0.1) == 385
+    # Tenhou table: 4th-place penalty 135/150/165/180 for 7/8/9/10 dan (slope 15)
+    for dan, pen in ((7, 135), (8, 150), (9, 165), (10, 180)):
+        assert float(stable_dan(0.2, 0.2, (90 * 0.2 + 45 * 0.2) / pen)) == pytest.approx(dan)
+    assert np.isinf(stable_dan(0.5, 0.5, 0.0)) and np.isnan(stable_dan(0.0, 0.0, 0.0))
+
+
+def _syn(G, rng, p4_zero=False):
+    seating = np.array([[0 if s == r else 1 for s in range(4)] for r in range(4)])
+    ranks = np.stack([[rng.permutation(4) + 1 for _ in range(4)] for _ in range(G)]).astype(np.int8)
+    if p4_zero:  # agent 0 never 4th (swap with the 3rd)
+        for g in range(G):
+            for r in range(4):
+                if ranks[g, r, r] == 4:
+                    j = int(np.flatnonzero(ranks[g, r] == 3)[0])
+                    ranks[g, r, r], ranks[g, r, j] = 3, 4
+    return seating, ranks, np.full(ranks.shape, 25000, np.int32)
+
+
+def test_single_wall_has_no_intervals_or_significance():
+    seating, ranks, scores = _syn(1, np.random.default_rng(0))
+    st = match_stats(ranks, scores, seating, ["x", "y"], n_boot=50)
+    for d in (st["agents"]["x"]["avg_rank"], st["agents"]["x"]["stable_dan"], st["diff"]["x - y"]["avg_pts"]):
+        assert np.isnan(d["ci_low"]) and np.isnan(d["ci_high"]) and np.isnan(d["se"])
+    md = format_markdown(st)
+    assert "n/a" in md and " *" not in md.replace("(* = CI excludes 0)", "")
+
+
+def test_stable_dan_interval_keeps_zero_fourth_draws_and_json_is_strict():
+    seating, ranks, scores = _syn(40, np.random.default_rng(1), p4_zero=True)
+    st = match_stats(ranks, scores, seating, ["x", "y"], n_boot=200)
+    sd = st["agents"]["x"]["stable_dan"]
+    assert np.isinf(sd["mean"]) and np.isinf(sd["ci_high"]) and sd["unbounded_high"]  # not silently finite
+    txt = json.dumps(json_safe(st), allow_nan=False)  # strict JSON, no NaN/Infinity
+    assert json.loads(txt)["agents"]["x"]["stable_dan"]["ci_high"] is None
+    assert "unbounded" in format_markdown(json_safe(st))
+
+
+# ------------------------------------------------------------------------------------------ checkpoint config
+CFG = {"model": {"preset": "tiny", "n_prelude": 1, "n_core": 1, "n_coda": 1, "n_loops": 2},
+       "moe": {"balance": "loss"}, "data": {"max_len": 2048}}
+
+
+def test_training_checkpoint_uses_its_own_saved_config(tmp_path):
+    torch.manual_seed(1)
+    old = json.loads(json.dumps(CFG))
+    old["model"]["moe_route_scale"] = 1.5
+    model = MahjongModel(model_config_from_json(old))
+    run = tmp_path / "run"
+    run.mkdir()
+    ckptio.save_checkpoint(run / "ckpt_00000010", model.state_dict(), {"config": old, "opt": {"x": torch.zeros(3)}}, 10, old)
+    new = json.loads(json.dumps(CFG))
+    new["model"]["moe_route_scale"] = 3.0  # the run config changed after the checkpoint was written
+    (run / "config.json").write_text(json.dumps(new))
+    ag = ModelAgent(run / "ckpt_00000010", device="cpu", amp=None)
+    assert ag.mcfg.moe_route_scale == 1.5
+    assert ag.mcfg == model_config_from_json(old)
+    assert ckptio.read_saved_config(run / "ckpt_00000010") == old
+
+
+def test_run_dir_resolves_best_once_for_weights_and_config(tmp_path):
+    torch.manual_seed(2)
+    run = tmp_path / "run"
+    run.mkdir()
+    a = json.loads(json.dumps(CFG)); a["model"]["moe_route_scale"] = 2.0
+    b = json.loads(json.dumps(CFG)); b["model"]["moe_route_scale"] = 4.0
+    ma, mb = MahjongModel(model_config_from_json(a)), MahjongModel(model_config_from_json(b))
+    ckptio.publish_best(run, ma.state_dict(), 1, a)
+    (run / "config.json").write_text(json.dumps(b))  # run config differs from the best export
+    ag = ModelAgent(run, device="cpu", amp=None)
+    assert ag.mcfg.moe_route_scale == 2.0
+    k = next(iter(ma.state_dict()))
+    assert torch.equal(ag.model.state_dict()[k].cpu(), ma.state_dict()[k])
+
+
+# ------------------------------------------------------------------------------------------ answer validation
+class Bad(PollRandomAgent):
+    def __init__(self, kind, **kw):
+        super().__init__(**kw)
+        self.kind = kind
+
+    def act(self, poll):
+        out = super().act(poll)
+        sel = out >= 0
+        if not sel.any():
+            return out
+        if self.kind == "float":
+            return out.astype(np.float64) + 0.9 * sel  # 1.9 would narrow to a legal 1
+        if self.kind == "bool":
+            return sel
+        if self.kind == "wrap":
+            o = out.astype(np.int64)
+            o[sel] += 65536
+            return o
+        if self.kind == "neg":
+            o = out.copy()
+            o[sel] = -2
+            return o
+        return out
+
+
+@pytest.mark.parametrize("kind,msg", [("float", "dtype"), ("bool", "dtype"), ("wrap", "0..63"), ("neg", "0..63")])
+def test_malformed_answers_rejected(kind, msg):
+    with pytest.raises(RuntimeError, match=msg):
+        play_match(env_factory(), {"a": Bad(kind, seed=1), "b": PollRandomAgent(2)}, "2v2", 1)
+
+
+def test_on_poll_gets_a_read_only_copy():
+    seen = []
+
+    def cb(p, actions):
+        seen.append(len(actions))
+        with pytest.raises(ValueError):
+            actions[:] = 0  # read-only
+        if len(actions):
+            assert not actions.flags.writeable
+
+    res = play_match(env_factory(), {"a": PollRandomAgent(1), "b": PollRandomAgent(2)}, "2v2", 1, on_poll=cb)
+    assert sum(seen) == res.n_decisions
+
+
+# ------------------------------------------------------------------------------------------------ kan-select
+def _layout(hands, first_draw):
+    used = [False] * 136
+
+    def alloc(t):
+        for i in range(t * 4, t * 4 + 4):
+            if not used[i]:
+                used[i] = True
+                return i
+        raise AssertionError(t)
+
+    haipai = [[alloc(t) for t in h] for h in hands]
+    first = alloc(first_draw)
+    rest = [i for i in range(136) if not used[i]]
+    return {"haipai": haipai, "live": [first] + rest[:69], "rinshan": rest[69:73], "dora_ind": rest[73:78],
+            "ura_ind": rest[78:83]}
+
+
+KIND_ACT_KAN, KIND_ACT_KAN_SELECT = 16, 17
+
+
+def test_two_stage_kan_select_fixture(export_dir):
+    import riichienv_ext as X
+    hands = [[24] * 4 + [25] * 4 + [0, 0, 8, 9, 17],
+             [0, 0, 3, 4, 10, 13, 16, 19, 22, 27, 28, 29, 30],
+             [1, 2, 5, 6, 7, 11, 12, 14, 15, 20, 21, 31, 32],
+             [33, 33, 26, 26, 23, 23, 30, 31, 32, 3, 4, 5, 6]]
+    env = X.VecEnv(1, [], threads=1)
+    env.start_game_from_round(0, _layout(hands, 18), [25000] * 4, 0, 0, 0, 0, seed=5)
+    ag = ModelAgent(export_dir, device="cpu", amp=None)
+    ag.controlled = np.array([[True, False, False, False]])
+    cap = []
+    orig = ag._fwd
+
+    def spy(batch, **kw):
+        o = orig(batch, **kw)
+        cap.append((batch, o))
+        return o
+
+    ag._fwd = spy
+    live = lambda: ag.feed.live  # noqa: E731
+
+    def step(p, actions):
+        actions = np.asarray(actions, np.int16)
+        ag.commit(actions)
+        env.step(actions)
+
+    # stage 1: the ordinary kan action (42) is available; commit it
+    p = env.poll(omniscient=True)
+    out = ag.act(p)
+    assert list(p["seat"]) == [0] and p["mask"][0] >> 42 & 1 and not p["kan_select"][0] and out[0] >= 0
+    step(p, [42])
+    # stage 2: kan-select row, two kannable tiles, tentative ACT_KAN is the last token
+    p = env.poll(omniscient=True)
+    n_before = len(cap)
+    out = ag.act(p)
+    assert list(p["kan_select"]) == [True] and int(p["mask"][0]) == (1 << 24 | 1 << 25)
+    assert len(cap) == n_before + 1, "the kan-select row must go through the model"
+    batch, o = cap[-1]
+    pos = int(batch["dec_pos"][0])
+    assert bool(batch["dec_kan_select"][0]) and int(batch["kind"][0, pos]) == KIND_ACT_KAN
+    assert pos == int(batch["attention_mask"][0].sum()) - 1 == len(live().tokens(0, 0)["kind"]) - 1
+    logits = o["kan_select"][0].float()
+    assert int(out[0]) == int(logits.argmax()) and int(out[0]) in (24, 25) and torch.isinf(logits[:24]).all()
+    tile = int(out[0])
+    step(p, out)
+    # next poll: the answered tile is part of the observed stream; the seat discards, an opponent (pon) answers
+    p = env.poll(omniscient=True)
+    ag.act(p)
+    tok = live().tokens(0, 0)
+    ks = np.flatnonzero(tok["kind"] == KIND_ACT_KAN_SELECT)
+    assert len(ks) == 1 and int(tok["tile"][ks[0]]) == tile and tok["kind"][ks[0] - 1] == KIND_ACT_KAN
+    assert list(p["seat"]) == [0]
+    low = int(p["mask"][0]) & -int(p["mask"][0])
+    step(p, [low.bit_length() - 1])
+    p = env.poll(omniscient=True)
+    out = ag.act(p)
+    assert list(p["seat"]) == [1] and list(out) == [-1]  # opponent-owned row, not answered by the agent
+    step(p, [45])  # merged array holds an action of another agent
+    p = env.poll(omniscient=True)
+    ag.act(p)
+    assert len(live().tokens(0, 0)["kind"]) > pos
+
+
+def test_truncated_prefix_position_shift(export_dir):
+    ag = ModelAgent(export_dir, device="cpu", amp=None, max_len=200)
+    shifts = []
+    orig = ag._fwd
+
+    def spy(batch, **kw):
+        for i in range(len(batch["dec_pos"])):
+            assert int(batch["dec_pos"][i]) == int(batch["attention_mask"][i].sum()) - 1  # decision = last token
+        shifts.extend(batch["pos_shift"].tolist())
+        return orig(batch, **kw)
+
+    ag._fwd = spy
+    play_match(env_factory(), {"ours": ag, "random": PollRandomAgent(3)}, "2v2", 1, seed=3)
+    assert max(shifts) > 0
+
+
+def test_sampling_stays_on_cpu(export_dir):
+    ag = ModelAgent(export_dir, device="cpu", amp=None, greedy=False, seed=4)
+    logits = torch.tensor([[0.0, -float("inf"), 1.0] + [-float("inf")] * 43] * 5)
+    pick = ag._pick(logits)
+    assert pick.device.type == "cpu" and set(pick.tolist()) <= {0, 2}

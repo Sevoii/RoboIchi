@@ -21,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 
+from roboichi.arena.stats import json_safe
 from roboichi.arena import HOUOU_WEIGHTS, default_env_factory, format_markdown, make_seating, play_match
 from roboichi.arena.match import PollRandomAgent
 from roboichi.arena.model_agent import ModelAgent
@@ -88,7 +89,8 @@ def main(argv=None) -> dict:
     report["model_stats"] = {n: dict(a.stats) for n, a in agents.items() if hasattr(a, "stats")
                              and isinstance(getattr(a, "stats"), dict)}
     out = Path(args.out)
-    out.write_text(json.dumps(report, indent=1, default=str))
+    report = json_safe(json.loads(json.dumps(report, default=str)))  # NaN / inf -> null
+    out.write_text(json.dumps(report, indent=1, allow_nan=False))
     md = format_markdown(report["stats"], f"{names[0]} vs {names[1]} ({args.format}, seed {args.seed})")
     md += (f"\n\n{res.n_games} games in {res.seconds:.0f}s ({report['games_per_s']:.2f} games/s, "
            f"{report['decisions_per_s']:.0f} decisions/s); seconds in agents: "

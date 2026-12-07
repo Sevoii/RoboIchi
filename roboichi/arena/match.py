@@ -174,6 +174,13 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
             secs[name] += time.perf_counter() - ts
             if ans.shape != (n,):
                 raise RuntimeError(f"agent {name!r} returned shape {ans.shape}, expected ({n},)")
+            # validate before narrowing: integer dtype only (no 1.9 -> 1, no bool), ids in [0, 63] or exactly -1
+            if ans.dtype.kind not in "iu":
+                raise RuntimeError(f"agent {name!r} returned dtype {ans.dtype}, expected integer action ids")
+            if n and (ans.min() < -1 or ans.max() > 63):
+                raise RuntimeError(f"agent {name!r}: action ids must be -1 (not mine) or in 0..63, got "
+                                   f"min {int(ans.min())} max {int(ans.max())}")
+            ans = ans.astype(np.int16)
             mine = row_owner == i
             answered = ans >= 0
             if not np.array_equal(answered, mine):
@@ -195,8 +202,10 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
             c = getattr(a, "commit", None)
             if c is not None:
                 c(actions)
-        if on_poll is not None:
-            on_poll(p, actions)
+        if on_poll is not None:  # observational: a read-only copy, the engine gets `actions`
+            view = actions.copy()
+            view.flags.writeable = False
+            on_poll(p, view)
         env.step(actions)
         n_decisions += n
         n_polls += 1

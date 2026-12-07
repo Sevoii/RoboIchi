@@ -45,16 +45,23 @@ from roboichi.train import ckpt as ckptio
 DEFAULT_MAX_LEN = 2048
 
 
-def find_config(path) -> Path:
-    """config.json belonging to `path` (run dir, export/checkpoint dir or model.safetensors file)."""
+def resolve_checkpoint(path):
+    """(weights path, trainer-config dict) of one checkpoint, resolved once so both belong together.
+
+    * run dir with ``best.json``: the pointer is resolved a single time and the export dir gives weights and config.json;
+    * export dir / ``model.safetensors`` in it: its own ``config.json``;
+    * training checkpoint dir (``ckpt_*``, has ``train_state.json``): the config saved in that checkpoint (never the
+      run-level ``config.json``, which may have changed since), read without loading the optimizer tensors.
+    """
     p = Path(path)
     if p.is_dir() and (p / ckptio.BEST_POINTER).exists():
         p = ckptio.resolve_best(p)
     d = p if p.is_dir() else p.parent
-    for cand in (d / "config.json", d.parent / "config.json"):  # export dir, or a ckpt_<step> dir inside a run dir
-        if cand.is_file():
-            return cand
-    raise FileNotFoundError(f"no config.json next to {path}")
+    if (d / ckptio.JSON_FILE).is_file():
+        return p, ckptio.read_saved_config(d)
+    if (d / "config.json").is_file():
+        return p, json.loads((d / "config.json").read_text())
+    raise FileNotFoundError(f"no config.json or {ckptio.JSON_FILE} next to {path}")
 
 
 def model_config_from_json(cfg: dict) -> ModelConfig:
@@ -71,10 +78,9 @@ def model_config_from_json(cfg: dict) -> ModelConfig:
 
 def load_model(checkpoint, device="cpu"):
     """(model in eval mode, ModelConfig, trainer config dict) from a safetensors checkpoint (see docs/checkpoints.md)."""
-    cfg_path = find_config(checkpoint)
-    raw = json.loads(cfg_path.read_text())
+    resolved, raw = resolve_checkpoint(checkpoint)
     mcfg = model_config_from_json(raw)
-    sd = ckptio.load_model_weights(checkpoint)
+    sd = ckptio.load_model_weights(resolved)
     sd = {(k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v for k, v in sd.items()}
     model = MahjongModel(mcfg)
     model.load_state_dict(sd)
@@ -188,6 +194,7 @@ class ModelAgent:
             for i in todo:
                 tok = self.feed.live.tokens(int(gi[i]), int(se[i]), max_len=self.max_len)
                 s = {k: tok[k] for k in TOKEN_FIELDS if k in tok}
+                s["pos_shift"] = tok["pos_shift"]
                 s["dec_pos"] = np.array([int(pos[i]) - int(tok["pos_shift"][0])], np.int64)
                 s["dec_mask"] = np.array([masks[i]], np.uint64)
                 s["dec_kan_select"] = np.array([bool(ksel[i])])
@@ -216,14 +223,17 @@ class ModelAgent:
             ks_logits = torch.full_like(pol, float("-inf"))
             ks_logits[:, :kan.shape[1]] = kan
             logits = torch.where(batch["dec_kan_select"][:, None], ks_logits, pol)
-            res[idx] = self._pick(logits).cpu().numpy()
+            res[idx] = self._pick(logits).numpy()
             self.stats["forward_batches"] += 1
         return res
 
     def _pick(self, logits: torch.Tensor) -> torch.Tensor:
-        """logits [N, 46] with -inf on illegal entries -> int64 [N]."""
+        """logits [N, 46] with -inf on illegal entries -> CPU int64 [N] (sampled ids never travel back to the device).
+
+        Sampling draws from one CPU generator in poll / batch order, so a sampled run is reproducible for a fixed
+        schedule (same slots, same wall list, same agents) but NOT across changes of the slot count or the schedule,
+        which change which rows share a poll and in which order they are drawn."""
         if self.greedy:
-            return logits.argmax(-1)
+            return logits.argmax(-1).cpu()
         t = self.temperature or 1.0
-        p = torch.softmax(logits / t, -1).cpu()
-        return torch.multinomial(p, 1, generator=self.gen)[:, 0].to(logits.device)
+        return torch.multinomial(torch.softmax(logits / t, -1).cpu(), 1, generator=self.gen)[:, 0]
