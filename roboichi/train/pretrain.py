@@ -111,7 +111,7 @@ DEFAULTS = {
              "history_dropout": 0.15, "suit_perm": "random", "pad_to_multiple": 64, "bucket_size": 128,
              "eval_batches": 16, "eval_workers": 0, "train_split": "train", "val_split": "val"},
     "optim": {"lr_adamw": 1e-3, "lr_muon": 1e-3, "wd_adamw": 0.01, "wd_muon": 0.01, "betas": [0.9, 0.95],
-              "muon_momentum": 0.95, "muon_impl": "batched", "muon_workspace_mib": 64, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
+              "muon_momentum": 0.95, "muon_impl": "batched", "muon_workspace_mib": 16, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
               "min_lr_ratio": 0.1, "decay_frac": 0.2},
     # optim.muon_impl "batched" (default; roboichi.train.muon.BatchedMuon, NS batched over same-shape matrices, same math and
     # state layout as torch's; muon_workspace_mib caps the stacked fp32 input per chunk) | "torch" (torch.optim.Muon, serial per-matrix NS).
@@ -225,7 +225,7 @@ def build_optimizers(model, o, moe=None):
         if impl not in ("batched", "torch"):
             raise ValueError(f"optim.muon_impl must be 'batched' or 'torch', got {impl!r}")
         muon_cls = BatchedMuon if impl == "batched" else torch.optim.Muon
-        extra = {"workspace_mib": o.get("muon_workspace_mib", 64)} if impl == "batched" else {}
+        extra = {"workspace_mib": o.get("muon_workspace_mib", 16)} if impl == "batched" else {}
         opts["muon"] = muon_cls(muon, **extra, lr=o["lr_muon"], weight_decay=o["wd_muon"],
                                 momentum=o["muon_momentum"], adjust_lr_fn="match_rms_adamw")
     opts["adamw"] = torch.optim.AdamW(groups, lr=o["lr_adamw"], betas=tuple(o["betas"]))

@@ -45,7 +45,7 @@ class BatchedMuon(Muon):
     """workspace_mib caps the stacked fp32 input of one batched chunk (NS intermediates are ~bf16 multiples of it).
     It is an attribute, not a param-group key, so state_dict()/param_groups stay identical to torch's."""
 
-    def __init__(self, params, *args, workspace_mib=64, **kwargs):
+    def __init__(self, params, *args, workspace_mib=16, **kwargs):
         super().__init__(params, *args, **kwargs)
         self.workspace_bytes = int(workspace_mib * 2**20)
 
