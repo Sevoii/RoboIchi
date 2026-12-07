@@ -355,3 +355,17 @@ def test_token_budgets_validated(tmp_path, key, val):
     cfg[sec][k] = val
     with pytest.raises(ValueError, match=k):
         Trainer(cfg, tmp_path / "v", train_factory=lambda e: iter([]), val_batches=[])
+
+
+def test_full_model_routed_init_matches_other_linears():
+    """The model-wide initializer gives the stacked routed weights the same normal(0, 0.02) as every nn.Linear
+    (independent of standalone MoEFFN init, which is fan-in uniform)."""
+    from roboichi.model.backbone import MoEFFN
+    torch.manual_seed(0)
+    m = MahjongModel(preset("tiny"))
+    ffn = next(x for x in m.modules() if isinstance(x, MoEFFN))
+    for w in (ffn.experts_up, ffn.experts_down):
+        assert abs(float(w.std()) - 0.02) < 0.001 and abs(float(w.mean())) < 0.001
+    assert abs(float(ffn.shared.up.weight.std()) - 0.02) < 0.001
+    assert abs(float(ffn.router.weight.std()) - 0.02) < 0.002
+    assert abs(float(MoEFFN(preset("tiny")).experts_up.std()) - 0.02) > 0.01  # standalone init differs (uniform fan-in)

@@ -249,3 +249,39 @@ def test_warning_text_states_slot_share(tmp_path, capsys):
     t = Trainer(_cfg(), tmp_path / "w2", train_factory=lambda e: iter([]), val_batches=[])
     t.warn_shares(torch.tensor([[0.5, 0.49, 0.01, 0.0]]), "unit")
     assert "slot share" in capsys.readouterr().out
+
+
+def _core_state(t, f, e):
+    """(weight slices, momentum slices) of expert e as clones."""
+    ws = [p.detach()[e].clone() for p in (f.experts_up, f.experts_down)]
+    ms = [t.opts["muon"].state[p]["momentum_buffer"][e].clone() for p in (f.experts_up, f.experts_down)]
+    return ws, ms
+
+
+def test_freeze_and_reactivate_expert_weights_momentum_and_ema(tmp_path, small_batches):
+    d = 0.9
+    cfg = _cfg("moe.balance=\"bias\"", "moe.bias_update=0.0", "train.ema_decay=0.9", "train.ema_start_step=1")
+    t = Trainer(cfg, tmp_path / "fr", train_factory=lambda e: iter(small_batches), val_batches=[])
+    t.train_step()
+    t.train_step()  # past the EMA copy phase; every expert carries momentum
+    f = t.model.backbone.core[0].ffn
+    names = {id(p): n for n, p in t.model.named_parameters()}
+    idx = {n: i for i, n in enumerate(t._ema_names)}
+    for blk in t.model.backbone.core:
+        blk.ffn.route_bias[3] = -1e4  # frozen: no rows
+    w0, m0 = _core_state(t, f, 3)
+    ema0 = [t.ema[idx[names[id(p)]]][3].clone() for p in (f.experts_up, f.experts_down)]
+    other_w0 = f.experts_up[0].detach().clone()
+    assert t.train_step()["moe/share"][0][3] == 0
+    w1, m1 = _core_state(t, f, 3)
+    for a, b in zip(w0 + m0, w1 + m1):  # both weight slices and both momentum slices untouched
+        assert torch.equal(a, b)
+    assert not torch.equal(other_w0, f.experts_up[0])  # others did train
+    for p, e0, w in zip((f.experts_up, f.experts_down), ema0, w1):  # EMA averaged the restored raw weights
+        torch.testing.assert_close(t.ema[idx[names[id(p)]]][3], e0 + (1 - d) * (w - e0), atol=1e-6, rtol=1e-5)
+    for blk in t.model.backbone.core:
+        blk.ffn.route_bias[3] = 1e4  # reactivated: every token goes to expert 3
+    t.train_step()
+    w2, m2 = _core_state(t, f, 3)
+    for a, b in zip(w1 + m1, w2 + m2):  # both weight slices and both momentum slices move again
+        assert not torch.equal(a, b)

@@ -553,3 +553,79 @@ def test_old_checkpoint_loads_into_full_model():
     b.load_state_dict(sd)
     for (n1, p1), (n2, p2) in zip(a.named_parameters(), b.named_parameters()):
         assert n1 == n2 and torch.equal(p1, p2)
+
+
+# ---- direct backward checks of the atomics-free gathers (CPU) ----------------------------------------------------
+def _gather_ref(flat, fidx):
+    return flat.to(torch.bfloat16).index_select(0, fidx)
+
+
+def test_tokgather_backward_matches_index_select_topk_and_repeats():
+    from roboichi.model.backbone import _TokGather
+    torch.manual_seed(0)
+    T, k, d = 6, 3, 8
+    ids = torch.stack([torch.randperm(5)[:k] for _ in range(T)]).reshape(-1)  # token-major, 5 experts
+    ids[:3] = torch.tensor([1, 1, 1])  # not a valid top-k, but repeats everything onto one expert
+    order = torch.argsort(ids, stable=True)
+    inv = torch.empty_like(order)
+    inv[order] = torch.arange(order.numel())
+    fidx = order // k  # token of each sorted slot; each token appears k times
+    w = torch.randn(T * k, d)
+    a = torch.randn(T, d, requires_grad=True)
+    b = a.detach().clone().requires_grad_()
+    (_TokGather.apply(a, fidx, inv, k).float() * w).sum().backward()
+    (_gather_ref(b, fidx).float() * w).sum().backward()
+    torch.testing.assert_close(a.grad, b.grad, atol=1e-2, rtol=1e-2)  # k slots summed per token; bf16 rounding only
+    a64 = torch.randn(T, d, dtype=torch.bfloat16, requires_grad=True)  # input dtype is returned
+    _TokGather.apply(a64, fidx, inv, k).float().sum().backward()
+    assert a64.grad.dtype == torch.bfloat16
+    assert torch.equal(a64.grad.float(), torch.full_like(a64.grad.float(), float(k)))
+
+
+def test_rowgather_backward_matches_index_select_unused_slots_and_empty_segment():
+    from roboichi.model.backbone import _RowGather
+    torch.manual_seed(1)
+    n_slots, N, d = 12, 5, 4  # 7 padded slots never read (including a whole empty "expert" segment of 4)
+    dest = torch.tensor([0, 1, 2, 8, 9])  # slots 3-7 (an empty expert's capacity) and 10-11 unused
+    slot_row = torch.zeros(n_slots, dtype=torch.long)
+    slot_row[dest] = torch.arange(N)
+    used = torch.zeros(n_slots, dtype=torch.bool)
+    used[dest] = True
+    w = torch.randn(N, d)
+    y1 = torch.randn(n_slots, d, requires_grad=True)
+    y2 = y1.detach().clone().requires_grad_()
+    out = _RowGather.apply(y1, dest, slot_row, used)
+    (out * w).sum().backward()
+    (y2.index_select(0, dest) * w).sum().backward()
+    assert torch.equal(out, y2.index_select(0, dest))
+    assert torch.equal(y1.grad, y2.grad)
+    assert (y1.grad[~used] == 0).all()
+    # permutation case (mask None): grouped path
+    perm = torch.randperm(N)
+    inv = torch.empty_like(perm)
+    inv[perm] = torch.arange(N)
+    y3 = torch.randn(N, d, requires_grad=True)
+    y4 = y3.detach().clone().requires_grad_()
+    (_RowGather.apply(y3, perm, inv, None) * w).sum().backward()
+    (y4.index_select(0, perm) * w).sum().backward()
+    assert torch.equal(y3.grad, y4.grad)
+
+
+def test_gather_composition_token_gradient_with_empty_expert_segment():
+    """Both gathers chained (the grouped dispatch shape): token input gradient equals the ordinary index_select chain,
+    with an expert that receives no rows."""
+    from roboichi.model.backbone import _RowGather, _TokGather
+    torch.manual_seed(2)
+    T, k, d = 7, 2, 6
+    ids = torch.randint(0, 3, (T * k,))  # experts 3.. empty
+    order = torch.argsort(ids, stable=True)
+    inv = torch.empty_like(order)
+    inv[order] = torch.arange(order.numel())
+    w = torch.randn(T * k, d)
+    x1 = torch.randn(T, d, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_()
+    xs = _TokGather.apply(x1, order // k, inv, k)
+    _RowGather.apply(xs.float() * 2, inv, order, None)  # warm: forward works on any dtype
+    (_RowGather.apply(xs.float() * 2, inv, order, None) * w).sum().backward()
+    (x2.to(torch.bfloat16).index_select(0, order // k).float().mul(2).index_select(0, inv) * w).sum().backward()
+    torch.testing.assert_close(x1.grad, x2.grad, atol=1e-2, rtol=1e-2)

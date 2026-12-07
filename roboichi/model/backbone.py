@@ -158,9 +158,11 @@ class MoEFFN(nn.Module):
         row per (token, slot) in token-major order [T*k, d]."""
         order, inv, _, rows = route[:4]
         xs, parts, off = flat.index_select(0, order // self.k), [], 0
+        ups, downs = self.experts_up.unbind(0), self.experts_down.unbind(0)  # one unbind per dispatch, slice views reused
         for e, c in enumerate(rows.tolist()):
             if c:
-                parts.append(self.expert(e, xs[off:off + c]))
+                g, u = F.linear(xs[off:off + c], ups[e]).chunk(2, dim=-1)
+                parts.append(F.linear(F.silu(g) * u, downs[e]))
                 off += c
         return torch.cat(parts).index_select(0, inv)
 

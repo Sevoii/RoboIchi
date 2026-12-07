@@ -602,8 +602,8 @@ class Trainer:
         if self.ema is None:
             return
         idx = {id(p): i for i, p in enumerate(self._ema_params)}
-        for p in ffn.experts[e].parameters():
-            self.ema[idx[id(p)]].copy_(p.detach())
+        for p in (ffn.experts_up, ffn.experts_down):  # stacked: only expert e's slice
+            self.ema[idx[id(p)]][e].copy_(p.detach()[e])
         r = ffn.router.weight
         self.ema[idx[id(r)]][e].copy_(r.detach()[e])
 
@@ -797,6 +797,11 @@ class Trainer:
 
     def load(self, path, allow_config_change=False):
         msd, s = ckptio.load_checkpoint(path)
+        if any(".experts." in k and k.endswith(".up.weight") for k in msd):  # before any trainer-state mutation
+            raise ValueError("cannot resume: this training checkpoint uses the legacy per-expert layout (experts.N.up/down.weight); "
+                             "its optimizer and EMA state do not map onto the stacked expert parameters. Resume is not supported "
+                             "for it: warm-start a new run from its model weights instead (weights-only load via "
+                             "roboichi.train.ckpt.load_model_weights; see docs/checkpoints.md)")
         self.check_stream_config(s["config"], s.get("index"))
         self.check_routing_config(s["config"])
         self.check_exact_config(s["config"], allow_config_change)

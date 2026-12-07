@@ -6,7 +6,7 @@ from torch import nn
 
 from roboichi.data.pretrain import expand_dec_mask
 
-from .backbone import Backbone
+from .backbone import Backbone, MoEFFN
 from .config import ModelConfig
 from .embed import TokenEmbedding
 from .heads import Heads
@@ -37,7 +37,10 @@ class MahjongModel(nn.Module):
 
     @staticmethod
     def _init(m):
-        if isinstance(m, nn.Linear):
+        if isinstance(m, MoEFFN):  # stacked routed experts: same normal(0, 0.02) the per-expert nn.Linear modules got
+            nn.init.normal_(m.experts_up, std=0.02)
+            nn.init.normal_(m.experts_down, std=0.02)
+        elif isinstance(m, nn.Linear):
             nn.init.normal_(m.weight, std=0.02)
             if m.bias is not None:
                 nn.init.zeros_(m.bias)

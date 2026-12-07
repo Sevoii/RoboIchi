@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
+import gc
 import json
 
 import pytest
@@ -223,3 +224,60 @@ def test_resume_requires_same_dropout(tmp_path, small_batches):
     ck = _mk(_cfg(), "a", tmp_path, small_batches).save()
     with pytest.raises(ValueError, match="dropout"):
         _mk(_cfg("model.dropout=0.1"), "b", tmp_path, small_batches).load(ck)
+
+
+# ---- legacy per-expert layout (ModuleList keys): weights-only compatibility --------------------------------------------
+def _legacy_sd(sd, n_experts):
+    out = {}
+    for k, v in sd.items():
+        for name in ("up", "down"):
+            if k.endswith(f".ffn.experts_{name}"):
+                for e in range(n_experts):
+                    out[f"{k[:-len(f'experts_{name}')]}experts.{e}.{name}.weight"] = v[e].clone()
+                break
+        else:
+            out[k] = v
+    return out
+
+
+def test_legacy_export_safetensors_loads_via_load_model_weights(tmp_path, small_batches):
+    t = _mk(_cfg(), "a", tmp_path, small_batches)
+    t.train_step()
+    sd = {k: v.detach().clone() for k, v in t.model.state_dict().items()}
+    old = _legacy_sd(sd, t.mcfg.n_experts)
+    assert any(".experts.0.up.weight" in k for k in old) and not any(k.endswith("experts_up") for k in old)
+    out = ckpt.export_model(tmp_path / "old_export", old, 1, {"model": {"preset": "tiny"}})
+    w = ckpt.load_model_weights(out)
+    assert any(".experts.0.up.weight" in k for k in w)  # file really is the old layout
+    fresh = _mk(_cfg(), "b", tmp_path, small_batches)
+    res = fresh.model.load_state_dict(w)
+    assert not res.missing_keys and not res.unexpected_keys
+    for k, v in fresh.model.state_dict().items():
+        assert torch.equal(v, sd[k]), k
+
+
+def test_legacy_training_checkpoint_resume_fails_before_state_mutation(tmp_path, small_batches):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    a = _mk(_cfg("train.ema_decay=0.9"), "a", tmp_path, small_batches)
+    a.train_step()
+    ck = a.save()
+    f = ck / "model.safetensors"
+    with safe_open(f, "pt") as fh:
+        meta = fh.metadata()
+        sd = {k: fh.get_tensor(k).clone() for k in fh.keys()}
+    del fh
+    gc.collect()  # Windows: the file must not stay mapped while it is rewritten
+    save_file(_legacy_sd(sd, a.mcfg.n_experts), f, metadata=meta)  # same generation header, old layout
+    b = _mk(_cfg("train.ema_decay=0.9"), "b", tmp_path, small_batches)
+    w0 = {k: v.clone() for k, v in b.model.state_dict().items()}
+    ema0 = [e.clone() for e in b.ema]
+    with pytest.raises(ValueError, match="legacy per-expert layout.*warm-start"):
+        b.load(ck, allow_config_change=True)
+    assert b.step == 0 and b.attempts == 0 and b._win is None
+    assert all(torch.equal(w0[k], v) for k, v in b.model.state_dict().items())
+    assert all(torch.equal(x, y) for x, y in zip(ema0, b.ema))
+    assert not b.opts["muon"].state  # optimizers untouched
+    # warm start from the same weights works
+    res = b.model.load_state_dict(ckpt.load_model_weights(ck))
+    assert not res.missing_keys and not res.unexpected_keys
