@@ -28,6 +28,11 @@ class ModelConfig:
     n_outcome_classes: int = 10
     grad_checkpoint: bool = False
     moe_balance: str = "loss"   # "loss": Switch balance loss; "bias": aux-loss-free per-expert selection bias
+    moe_gate: str = "softmax"   # "softmax": prob of chosen expert(s); "sigmoid": s_i = sigmoid(logit_i);
+    #                             "sigmoid_norm": sigmoid scores renormalised over the chosen top-k (needs moe_top_k >= 2)
+    moe_top_k: int = 1          # routed experts per token
+    moe_route_scale: float = 1.0  # multiplies the summed routed output
+    moe_expert_div: int = 1     # routed expert hidden = expert_hidden // moe_expert_div (shared expert unchanged)
     omniscient: bool = False    # model consumes `hands4` (critic-side input); player view ignores it
 
     def __post_init__(self):
@@ -36,6 +41,19 @@ class ModelConfig:
         self.q_range = tuple(self.q_range)
         if self.ffn_hidden == 0:
             self.ffn_hidden = max(64, round(8 * self.d_model / 3 / 64) * 64)
+        if self.moe_gate not in ("softmax", "sigmoid", "sigmoid_norm"):
+            raise ValueError(f"moe_gate must be 'softmax', 'sigmoid' or 'sigmoid_norm', got {self.moe_gate!r}")
+        if not 1 <= self.moe_top_k <= self.n_experts:
+            raise ValueError(f"moe_top_k must be in [1, n_experts={self.n_experts}], got {self.moe_top_k}")
+        if self.moe_gate == "sigmoid_norm" and self.moe_top_k < 2:
+            raise ValueError("moe_gate='sigmoid_norm' requires moe_top_k >= 2: with k=1 the normalised gate is "
+                             "identically 1, so the router would receive no gradient")
+        if not self.moe_route_scale > 0:
+            raise ValueError(f"moe_route_scale must be > 0, got {self.moe_route_scale}")
+        if self.moe_expert_div < 1:
+            raise ValueError(f"moe_expert_div must be >= 1, got {self.moe_expert_div}")
+        if self.routed_hidden < 8:
+            raise ValueError(f"routed expert width expert_hidden // moe_expert_div = {self.routed_hidden} must be >= 8")
         if self.d_model % self.n_heads or self.n_heads % self.n_kv_heads:
             raise ValueError("d_model % n_heads and n_heads % n_kv_heads must be 0")
         if (self.d_model // self.n_heads) % 2:
@@ -45,6 +63,11 @@ class ModelConfig:
     def expert_hidden(self):
         """Shared expert and every routed expert use half the dense width: active = shared + 1 routed."""
         return self.ffn_hidden // 2
+
+    @property
+    def routed_hidden(self):
+        """Routed expert width. The grouped-GEMM path needs it % 8 == 0 (otherwise the per-expert loop is used)."""
+        return self.expert_hidden // self.moe_expert_div
 
     def to_dict(self):
         return asdict(self)

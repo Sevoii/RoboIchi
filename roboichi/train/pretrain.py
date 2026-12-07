@@ -117,7 +117,8 @@ DEFAULTS = {
     # moe: balance "loss" (Switch loss, default) | "bias" (aux-loss-free selection bias, Switch weight forced to 0);
     # bias_update = u in b_i += u*sign(mean_load - load_i); jitter_steps/jitter_eps = router-input noise early on;
     # revive_below > 0 = copy the busiest expert into any expert whose share over the last log window is below it
-    # (after optim.warmup_steps); warn_below = log warning threshold on per-expert token share.
+    # (after optim.warmup_steps); warn_below = log warning threshold on per-expert token share, stated for 8 experts
+    # (scaled by 8 / n_experts). revive_below is used as given.
     # router_optimizer "muon" | "adamw" (which optimizer owns the router weights); router_lr_mult scales the router
     # group's LR; router_wd (null = the owning optimizer's normal wd). Specialization levers: these + loss.w_lb / loss.w_z.
     "moe": {"router_optimizer": "muon", "router_lr_mult": 1.0, "router_wd": None, "balance": "loss", "bias_update": 1e-3, "jitter_steps": 0, "jitter_eps": 0.01,
@@ -482,11 +483,11 @@ class Trainer:
         return done
 
     def warn_shares(self, share, where):
-        lo = self.cfg["moe"]["warn_below"]
+        lo = self.cfg["moe"]["warn_below"] * 8 / self.mcfg.n_experts  # 2% at 8 experts; scales with the uniform share
         for j, row in enumerate(torch.as_tensor(share).reshape(-1, torch.as_tensor(share).shape[-1])):
             bad = torch.nonzero(row < lo).flatten().tolist()
             if bad:
-                print(f"WARNING {where}: core block {j} experts {bad} below {lo:.0%} token share "
+                print(f"WARNING {where}: core block {j} experts {bad} below {lo:.2%} token share "
                       f"({[round(float(row[e]), 4) for e in bad]})", flush=True)
 
     @torch.no_grad()

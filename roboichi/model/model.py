@@ -44,7 +44,7 @@ class MahjongModel(nn.Module):
 
     def forward(self, batch, forced_experts=None, with_q=False, next_token=True):
         """Returns dict: policy / kan_select (masked logits) / aux decision logits / next-token logits /
-        experts (ids [n_core, B, L]) / lb, z, usage."""
+        experts (ids [n_core, B, L], or [n_core, B, L, k] when moe_top_k > 1) / lb, z, usage."""
         valid = batch["attention_mask"]
         h, experts, aux = self.backbone(self.embed(batch), valid, forced_experts)
         dec = h[batch["dec_batch"], batch["dec_pos"]]
@@ -62,5 +62,5 @@ class MahjongModel(nn.Module):
         c = self.cfg
         total = sum(p.numel() for p in self.parameters())
         per_expert = sum(p.numel() for p in self.backbone.core[0].ffn.experts[0].parameters())
-        inactive = c.n_core * (c.n_experts - 1) * per_expert
+        inactive = c.n_core * (c.n_experts - c.moe_top_k) * per_expert
         return total, total - inactive

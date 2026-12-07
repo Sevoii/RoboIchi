@@ -68,13 +68,18 @@ class SpecCounts:
 
     @torch.no_grad()
     def add(self, out, batch):
-        ids = out["experts"]  # [C, B, L]
+        ids = out["experts"]  # [C, B, L] (k = 1) or [C, B, L, k]: every chosen (token, expert) pair counts 1/k
+        k = ids.shape[-1] if ids.dim() == 4 else 1
         valid = batch["attention_mask"].bool()
         cls = primary_class(batch["dec_class"])
         db, dp = batch["dec_batch"], batch["dec_pos"]
+        kind, w_tok, w_dec = batch["kind"], valid.float() / k, torch.ones_like(cls, dtype=torch.float32) / k
+        if k > 1:
+            kind, w_tok, cls = (t[..., None].expand(*t.shape, k) for t in (kind, w_tok, cls))
+            w_dec = w_dec[:, None].expand(-1, k)
         for c in range(ids.shape[0]):
-            self.kind[c] += joint_counts(ids[c], batch["kind"], valid, self.E, N_KINDS)
-            self.dec[c] += joint_counts(ids[c][db, dp], cls, torch.ones_like(cls), self.E, len(DEC_NAMES))
+            self.kind[c] += joint_counts(ids[c], kind, w_tok, self.E, N_KINDS)
+            self.dec[c] += joint_counts(ids[c][db, dp], cls, w_dec, self.E, len(DEC_NAMES))
         self.gate += out["gate_sum"].float()
         self.n += out["valid_n"].float()
 
