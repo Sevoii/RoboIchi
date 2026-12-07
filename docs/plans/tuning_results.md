@@ -453,3 +453,51 @@ Findings:
 - **Tests:** in WSL with the GPU, 304 passed and 5 skipped. Codex approved, with three low notes, all fixed in 30c85fa.
 - **Recommendation:** use `"logit"` for new gate_b runs. It is free, removes a pathology and keeps every expert trained. The quality case beyond that is unproven.
   - It cannot be switched on mid-run: resuming the 5 h checkpoint needs `"score"`.
+
+### 10.3 Step back: is per-step expert balance the right target? (2026-12-07)
+
+**Routing ablations (eval only).** Each checkpoint was evaluated on 24 val batches in four modes:
+- *normal*;
+- *no bias*: the selection bias zeroed, so the pure router decides;
+- *random*: 4 random distinct experts per token, with gates from the router;
+- *routed off*: `route_scale = 0`, so only the shared expert runs.
+
+| checkpoint | normal | no bias | random experts | routed off |
+|---|---|---|---|---|
+| proxy, score (`gb_score`) | 0.5416 | +0.0002 | +0.0754 | +0.0798 |
+| proxy, logit (`gb_logit`) | 0.5416 | +0.0003 | +0.0554 | +0.0545 |
+| base 5 h, score (`base_gb_5h`, step 6500) | 0.4832 | +0.0012 | +0.0255 | +0.0294 |
+| base 650 steps, logit (`base_gb_logit`) | 0.6237 | −0.0001 | +0.0261 | +0.0125 |
+
+What the ablations show:
+- **The routed experts matter, and so does the router's choice.**
+  - Turning them off costs 0.013–0.080 NLL.
+  - Random experts are about as bad as none.
+  - So the experts are specialised and the router picks them meaningfully.
+- **The balancing bias contributes nothing at inference.**
+  - In the logit runs the bias spans 4–12 logits and changes many routes, yet zeroing it changes NLL by at most 0.0003.
+  - The experts the bias forces in get small gates and add almost nothing. Most of the routed value comes from the router's own top choices.
+  - In the logit runs, a large share of routed compute goes to slots the router did not want.
+- **Every balancing variant tried so far ties on NLL:**
+  - score vs logit bias space;
+  - Switch loss vs bias, and w_lb 0.01 vs 0.001 (§3b);
+  - gate_a collapsing to about 4 of 8 experts with NLL unchanged (§6).
+
+**What balance is for:**
+- **Systems.** In expert-parallel training across many GPUs, an overloaded expert stalls its device or drops tokens past capacity. That is why large MoEs enforce balance at the micro-batch level.
+  - Here there is one GPU and dropless dispatch, so this reason mostly does not apply. Imbalance only makes the grouped GEMMs a little less even.
+- **Capacity.** A dead expert is wasted parameters, and an expert that never gets gradients never improves. This reason does apply, but it needs only *long-run* coverage, not per-step uniformity.
+- **Literature agrees.**
+  - The Qwen team's "Demons in the Detail" (ACL 2025, used for Qwen3-MoE) finds that balancing over each micro-batch hurts quality and expert specialisation. Balancing over the global batch is better: about 0.1 pretraining PPL.
+  - DeepSeek's loss-free balancing uses a small update speed, and notes that a large one makes loads oscillate. That is the herding seen in §10.1.
+
+**Conclusion.** Uniform expert use per step is the wrong target for this setup. The better targets:
+1. Every expert alive and trained over a long window, measured by gate mass as well as slot count.
+2. The router's choice decides the routes. The bias should only correct persistent starvation, not override per-token preference.
+3. Little compute spent on slots with negligible gates.
+
+**Proposed proxy experiments** (100M tokens, about 25 min each at daytime limits):
+- (a) logit space with gentle u = 0.002;
+- (b) no balancing (u = 0);
+- (c) top-2 instead of top-4 with gentle balancing. The router mostly relies on about 2 experts, so this could make the routed path cheaper.
+- Each is judged on NLL, the routed-off and random ablation deltas, long-window gate mass per expert, and tok/s.
