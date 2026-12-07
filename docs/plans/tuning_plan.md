@@ -88,3 +88,8 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
   - The profile showed serial per-expert Muon taking about 54% of GPU time.
   - `BatchedMuon` (`wp/muonbatch`, Codex approved after 2 rounds) merged as `9afb96b` and is the default. Compiled proxy: moe_d +8–20%, gate_b +24%.
   - gate_b is still about 25% slower than moe_d with the same optimizer. The remaining cost is the grouped expert compute (many small matmuls).
+- 2026-12-07: user: "speed up everything as much as you can", and all checkpoints in safetensors.
+  - **Speed pass.** It is split into stages, one GPU benchmarker at a time.
+    1. `wp/expertfast`: stacked expert params with no per-call weight stack, 3-D params in BatchedMuon, and a padded-bmm vs `_grouped_mm` comparison. On sm86, `_grouped_mm` likely falls back to per-group mm.
+    2. Then profile base end to end: attention, embedding MLPs, heads, eval overhead, compile warmup, data loading.
+  - **Checkpoints.** `wp/ckpt` moves checkpoints to safetensors. Weights and training-state tensors go in safetensors files, with non-tensor state in a JSON sidecar. There is a one-off converter for old `.pt` files.
