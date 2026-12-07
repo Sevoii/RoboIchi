@@ -83,3 +83,8 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
   - `gate_a` collapsed to about 4 of 8 experts per block, with NLL unchanged.
   - The Codex review requested changes (sigmoid underflow, resume config check, plus low items). The fixes are with the Sonnet coder.
   - Open: whether gate_b's quality is worth the speed cost, given the dispatch is not yet optimised for 32 narrow experts.
+- 2026-12-07: `wp/moegate` merged (`baf0023`, Codex approved after 4 rounds).
+  - User asked to speed gate_b up.
+  - The profile showed serial per-expert Muon taking about 54% of GPU time.
+  - `BatchedMuon` (`wp/muonbatch`, Codex approved after 2 rounds) merged as `9afb96b` and is the default. Compiled proxy: moe_d +8–20%, gate_b +24%.
+  - gate_b is still about 25% slower than moe_d with the same optimizer. The remaining cost is the grouped expert compute (many small matmuls).

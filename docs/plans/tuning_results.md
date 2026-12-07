@@ -189,6 +189,12 @@ Findings:
       - In the profile, `BatchedMuon.step` is now 13 ms (1.7% of GPU time).
       - The remaining gap is the expert compute: about 2,600 small `mm` calls plus `index_add_` / `gather` in the grouped dispatch.
     - Base (8 experts) gains only about 1% eager, since its 3.3 s step dwarfs the about 35 ms saved.
+    - **Codex review (2 rounds) and merge.** Merged to master as `9afb96b`; it is now the default (`optim.muon_impl="batched"`; `"torch"` keeps the serial path). After the review fixes:
+      - Non-fp32 params with Nesterov off use torch's own step, for exact bf16 buffer parity.
+      - Workspace is chunked at `optim.muon_workspace_mib` = 16. On base, the optimizer step peaks at +50 MiB, against +28 MiB for torch and +174 MiB unchunked. End-to-end peak is unchanged at 7.1 GB.
+      - Validation runs before any state mutation.
+      - There are 36 optimizer tests. In WSL: 158 passed, 1 skipped.
+      - A post-fix re-run measured +8–10% on 8-expert proxy compile. The pre-fix pair above showed +20%. Session-to-session variance is about 10%.
     - Absolute tok/s varies by about 10% between sessions on this card, so compare only within a table.
 - **gate_a (8 experts, top-1, plain sigmoid) collapsed.**
   - Per-token entropy is 0.16/0.38 and mean-distribution entropy is 0.40/0.60.
