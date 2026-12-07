@@ -19,6 +19,7 @@ import time
 import tomllib
 import warnings
 from contextlib import contextmanager
+from dataclasses import asdict
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -441,18 +442,29 @@ class Trainer:
         finally:
             self._ema_swap()
 
+    def _with_params(self, named):
+        """Model state dict with parameters taken from ``named`` (unique parameter name -> tensor); buffers are live."""
+        first, alias = {}, {}
+        for n, p in self.model.named_parameters(remove_duplicate=False):
+            alias[n] = first.setdefault(id(p), n)  # tied parameters share one entry
+        return {k: (named[alias[k]] if k in alias else v) for k, v in self.model.state_dict().items()}
+
     def ema_state_dict(self):
         """Full model state dict with the EMA parameters; buffers (route bias, ...) are the live values."""
-        idx = {id(p): i for i, p in enumerate(self._ema_params)}
-        pmap = {n: idx[id(p)] for n, p in self.model.named_parameters(remove_duplicate=False)}
-        return {k: (self.ema[pmap[k]] if k in pmap else v) for k, v in self.model.state_dict().items()}
+        return self._with_params(dict(zip(self._ema_names, self.ema)))
 
-    def _export_weights(self, weights):
-        """(state dict, header/config metadata) of the best export for ``weights`` in {"raw", "ema"}."""
-        if weights == "ema" and self.ema is not None:
+    def _export_weights(self, weights, saved_ema=None):
+        """(state dict, header/config metadata) of the best export for ``weights`` in {"raw", "ema"}. ``saved_ema``
+        (name -> tensor, from a checkpoint) supplies the shadow when EMA is not enabled in this process."""
+        if weights == "ema" and (self.ema is not None or saved_ema is not None):
             t = self.cfg["train"]
-            return self.ema_state_dict(), {"weights": "ema", "ema_decay": t["ema_decay"], "ema_start_step": t["ema_start_step"]}
+            sd = self.ema_state_dict() if self.ema is not None else self._with_params(saved_ema)
+            return sd, {"weights": "ema", "ema_decay": t["ema_decay"], "ema_start_step": t["ema_start_step"]}
         return self.model.state_dict(), {"weights": "raw"}
+
+    def best_source(self):
+        """Weights the best-checkpoint metric is computed on right now: "ema" | "raw"."""
+        return "ema" if self.best_on_ema() else "raw"
 
     # ---- steps ----------------------------------------------------------------------------------------------
     def _autocast(self):
@@ -559,6 +571,7 @@ class Trainer:
                 if src == e:
                     continue
                 blk.ffn.revive(e, src, mo["revive_noise"])
+                self._ema_reset_revived(blk.ffn, e)
                 for opt in self.opts.values():  # stale optimizer state belongs to the old weights
                     for p in blk.ffn.experts[e].parameters():
                         opt.state.pop(p, None)
@@ -567,6 +580,18 @@ class Trainer:
                             v[e].zero_()
                 done.append((j, e, src))
         return done
+
+    @torch.no_grad()
+    def _ema_reset_revived(self, ffn, e):
+        """Revival replaces expert e and its router row in the raw weights: the shadow slices are reset to those
+        revived raw values (the pre-revival average describes a different expert), whatever the EMA phase."""
+        if self.ema is None:
+            return
+        idx = {id(p): i for i, p in enumerate(self._ema_params)}
+        for p in ffn.experts[e].parameters():
+            self.ema[idx[id(p)]].copy_(p.detach())
+        r = ffn.router.weight
+        self.ema[idx[id(r)]][e].copy_(r.detach()[e])
 
     def warn_shares(self, share, where):
         lo = self.cfg["moe"]["warn_below"] * 8 / self.mcfg.n_experts  # slot share: 2% at 8 experts; scales with the uniform share
@@ -652,7 +677,7 @@ class Trainer:
         return {"opt": {k: v.state_dict() for k, v in self.opts.items()},
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
-                "best_val": self.best_val, "best_step": self.best_step, "best_weights": self.best_weights, "attempts": self.attempts, "rng": rng_state(), "config": self.cfg,
+                "best_val": self.best_val, "best_step": self.best_step, "best_weights": self.best_weights, "best_src": self.best_source(), "attempts": self.attempts, "rng": rng_state(), "config": self.cfg,
                 "index": self.index_identity(),
                 **({"ema": dict(zip(self._ema_names, self.ema))} if self.ema is not None else {}),
                 # pending revival/warning window (only needed for resume equivalence when revival is on)
@@ -729,7 +754,13 @@ class Trainer:
         diff = []
         for sec, keys in self.EXACT_KEYS.items():
             if keys is None:
-                if saved.get(sec, {}) != self.cfg[sec]:
+                old, new = saved.get(sec, {}), self.cfg[sec]
+                if sec == "loss":  # effective settings: defaults filled in (an explicit default equals an absent key)
+                    try:
+                        old, new = asdict(LossConfig(**old)), asdict(LossConfig(**new))
+                    except TypeError:
+                        pass
+                if old != new:
                     diff.append(f"{sec}: saved {saved.get(sec, {})!r} != current {self.cfg[sec]!r}")
                 continue
             for k in keys:
@@ -755,16 +786,21 @@ class Trainer:
         self.check_stream_config(s["config"], s.get("index"))
         self.check_routing_config(s["config"])
         self.check_exact_config(s["config"], allow_config_change)
+        saved_ema = s.get("ema")
+        ema_ok = self._ema_valid(saved_ema)
+        if self.ema is not None and not ema_ok and not allow_config_change:
+            raise ValueError("cannot resume exactly: train.ema_decay > 0 but the checkpoint's EMA state is missing or invalid "
+                             "(names/shapes/dtype do not match the model); pass allow_config_change / --allow-config-change "
+                             "to restart the EMA from the loaded weights")
         self.model.load_state_dict(msd)
+        self._loaded_ema = saved_ema if ema_ok else None  # kept so an interrupted EMA best export can be recovered
         if self.ema is not None:
-            saved_ema = s.get("ema")
-            if saved_ema is not None and list(saved_ema) == self._ema_names:
-                with torch.no_grad():
+            with torch.no_grad():
+                if ema_ok:
                     for e, n in zip(self.ema, self._ema_names):
                         e.copy_(saved_ema[n])
-            else:  # checkpoint without EMA (or a different parameter set): start the shadow from the loaded weights
-                warnings.warn("checkpoint has no matching EMA state: EMA restarts from the loaded weights")
-                with torch.no_grad():
+                else:  # explicitly authorised restart
+                    warnings.warn("checkpoint has no matching EMA state: EMA restarts from the loaded weights")
                     torch._foreach_copy_(self.ema, [p.detach() for p in self._ema_params])
         self.best_weights = s.get("best_weights", "raw")
         for k, v in self.opts.items():
@@ -780,7 +816,23 @@ class Trainer:
         self._win = list(w) if w is not None else None
         self.stream = None
         set_rng_state(s["rng"])
-        self.reconcile_best()
+        self.reconcile_best()  # repairs an interrupted export from the source it was selected on (saved shadow if EMA)
+        old_src = s.get("best_src", "raw")
+        if old_src != self.best_source() and self.best_val != float("inf"):
+            msg = (f"best-selection source changed {old_src} -> {self.best_source()}: best baseline reset "
+                   f"(was {self.best_val} at step {self.best_step}); the previous best export is kept until a new best is saved")
+            print(msg, flush=True)
+            self.best_val, self.best_step = float("inf"), None
+            self.log({"step": self.step, "event": "best_baseline_reset", "from": old_src, "to": self.best_source()})
+        self._loaded_ema = None
+
+    def _ema_valid(self, saved):
+        """Saved shadow = dict name -> fp32 tensor with exactly the model's parameter names, shapes and dtype."""
+        if not isinstance(saved, dict):
+            return False
+        params = dict(self.model.named_parameters())
+        return set(saved) == set(params) and all(
+            torch.is_tensor(saved[n]) and saved[n].shape == p.shape and saved[n].dtype == torch.float32 for n, p in params.items())
 
     def reconcile_best(self):
         """A crash between the checkpoint and the best-export publication leaves best_val ahead of the export:
@@ -790,7 +842,7 @@ class Trainer:
             return
         if self.best_step == self.step:
             print(f"re-publishing best export for step {self.step}", flush=True)
-            sd, extra = self._export_weights(self.best_weights)
+            sd, extra = self._export_weights(self.best_weights, getattr(self, "_loaded_ema", None))
             ckptio.publish_best(self.run_dir, sd, self.step, self.cfg, extra=extra)
         elif have != self.best_step:
             warnings.warn(f"best export is stale/missing (have {have}, expected step "

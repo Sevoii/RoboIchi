@@ -39,8 +39,15 @@ class LossConfig:
     label_smoothing: float = 0.0  # eps: policy / kan-select target = (1-eps) on the human action + eps/|legal| on every legal action
 
 
-def policy_terms(out, batch):
-    """Per-decision CE (46-way or 34-way for kan-select rows) and argmax correctness. Returns (ce[N], correct[N])."""
+def policy_terms_ex(out, batch, eps=0.0):
+    """One pass over both heads: (ce[N], correct[N], ce_smooth[N] or None).
+
+    ce: per-decision CE (46-way policy, or 34-way for kan-select rows) against the human action. correct: argmax hit.
+    ce_smooth (only when eps > 0) is the CE against the label-smoothed target, smoothing over LEGAL actions only:
+    target = (1-eps) * onehot(action) + eps / |legal| * 1[legal], i.e. CE_s = (1-eps) * CE + eps * mean_{a legal}(-log p_a).
+    Illegal actions get exactly 0 target mass. The log-softmaxes (and the argmax) are computed once and shared by
+    the hard and the smoothed term.
+    """
     ks = batch["dec_kan_select"]
     target = batch["dec_target"]
     pol_t = torch.where(ks, 0, target)
@@ -48,33 +55,28 @@ def policy_terms(out, batch):
     # Rows the other head does not own can be all -inf (NaN grads): neutralise them before log_softmax.
     pol = out["policy"].masked_fill(ks[:, None], 0.0)
     kan = out["kan_select"].masked_fill(~ks[:, None], 0.0)
-    ce_pol = -F.log_softmax(pol, -1).gather(1, pol_t[:, None])[:, 0]
-    ce_kan = -F.log_softmax(kan, -1).gather(1, kan_t[:, None])[:, 0]
-    ce = torch.where(ks, ce_kan, ce_pol)
+    lp_pol, lp_kan = F.log_softmax(pol, -1), F.log_softmax(kan, -1)
+    ce = torch.where(ks, -lp_kan.gather(1, kan_t[:, None])[:, 0], -lp_pol.gather(1, pol_t[:, None])[:, 0])
     pred = torch.where(ks, kan.argmax(-1), pol.argmax(-1))
-    return ce, pred == target
+    ce_s = None
+    if eps > 0:
+        bits = expand_dec_mask(batch["dec_mask"])
+        n_pol, n_kan = pol.shape[-1], kan.shape[-1]
+        uni_pol = -lp_pol.masked_fill(~bits[:, :n_pol], 0.0).sum(-1) / bits[:, :n_pol].sum(-1).clamp(min=1)
+        uni_kan = -lp_kan.masked_fill(~bits[:, :n_kan], 0.0).sum(-1) / bits[:, :n_kan].sum(-1).clamp(min=1)
+        ce_s = (1.0 - eps) * ce + eps * torch.where(ks, uni_kan, uni_pol)
+    return ce, pred == target, ce_s
+
+
+def policy_terms(out, batch):
+    """Per-decision CE (46-way or 34-way for kan-select rows) and argmax correctness. Returns (ce[N], correct[N])."""
+    ce, correct, _ = policy_terms_ex(out, batch)
+    return ce, correct
 
 
 def smoothed_policy_ce(out, batch, eps):
-    """Per-decision CE against the label-smoothed target, smoothing over LEGAL actions only (illegal ones get exactly 0).
-
-    target = (1-eps) * onehot(human action) + eps / |legal| * 1[legal]; so
-    CE_s = (1-eps) * CE + eps * mean_{a legal}(-log p_a). Rows are the 46-way policy head, or the 34-way kan-select
-    head for ``dec_kan_select`` rows (legal set = the first 34 mask bits). Returns ce_s[N] (unweighted).
-    """
-    ks = batch["dec_kan_select"]
-    ce, _ = policy_terms(out, batch)
-    bits = expand_dec_mask(batch["dec_mask"])
-    legal_pol, legal_kan = bits[:, :out["policy"].shape[-1]], bits[:, :out["kan_select"].shape[-1]]
-    pol = out["policy"].masked_fill(ks[:, None], 0.0)
-    kan = out["kan_select"].masked_fill(~ks[:, None], 0.0)
-    legal = torch.where(ks[:, None], F.pad(legal_kan, (0, legal_pol.shape[-1] - legal_kan.shape[-1])), legal_pol)
-    logits = torch.where(ks[:, None], F.pad(kan, (0, pol.shape[-1] - kan.shape[-1]), value=0.0), pol)
-    logp = F.log_softmax(torch.where(legal, logits, torch.full_like(logits, float("-inf"))), -1)
-    # a row without any legal action (cannot happen for real decisions) would be all -inf: neutralise it
-    uni = -logp.masked_fill(~legal, 0.0).sum(-1) / legal.sum(-1).clamp(min=1)
-    uni = torch.nan_to_num(uni, nan=0.0, posinf=0.0)
-    return (1.0 - eps) * ce + eps * uni
+    """Per-decision CE against the legal-only label-smoothed target (unweighted); see ``policy_terms_ex``."""
+    return policy_terms_ex(out, batch, eps)[2] if eps > 0 else policy_terms_ex(out, batch)[0]
 
 
 ACT_MIN, ACT_MAX = KINDS["ACT_DISCARD"], KINDS["ACT_PASS"]  # contiguous action-token kinds
@@ -134,7 +136,7 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
     d = denoms or denominators(batch)
     cl = lambda k: max(d[k], 1e-6 if k == "policy" else 1.0)  # noqa: E731
     w = batch["dec_weight"].float()
-    ce, correct = policy_terms(out, batch)
+    ce, correct, ce_s = policy_terms_ex(out, batch, cfg.label_smoothing if 0.0 <= cfg.label_smoothing < 1.0 else 0.0)
     terms = {"policy": torch.where(w > 0, ce, 0.0).mul(w).sum() / cl("policy")}  # weight-0 rows never contribute
     # "policy" is always the unsmoothed NLL (comparable across runs); with label smoothing the smoothed loss is
     # logged as "policy_smooth" and is what the total optimises.
@@ -142,7 +144,6 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
         raise ValueError(f"loss.label_smoothing must be in [0, 1), got {cfg.label_smoothing!r}")
     pol_train = terms["policy"]
     if cfg.label_smoothing > 0:
-        ce_s = smoothed_policy_ce(out, batch, cfg.label_smoothing)
         pol_train = terms["policy_smooth"] = torch.where(w > 0, ce_s, 0.0).mul(w).sum() / cl("policy")
 
     if any(getattr(cfg, k) for k in ("w_next_kind", "w_next_actor", "w_next_tile")) and "next" in out:

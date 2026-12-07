@@ -76,6 +76,7 @@ Checkpoints are safetensors directories, see `docs/checkpoints.md`.
   `export.weights` ("ema"|"raw", plus decay/start step) is recorded in the export's `config.json`, the safetensors
   header and `best.json`. Training checkpoints keep the raw weights in `model.safetensors` and the shadow in the train
   state (exact resume).
+  Revival resets the revived expert's and router row's shadow slices to the revived raw values. See `docs/checkpoints.md` for the resume rules.
 - Logging: JSONL always; TensorBoard only if installed (optional import).
 
 ## M6. Tests (`tests/model/`, CPU, `tiny` preset)

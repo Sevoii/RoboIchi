@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from roboichi.model import MahjongModel, preset
-from roboichi.model.loss import LossConfig, policy_terms, pretrain_loss, smoothed_policy_ce
+from roboichi.model.loss import LossConfig, policy_terms, policy_terms_ex, pretrain_loss, smoothed_policy_ce
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.train import ckpt
 from roboichi.train.pretrain import Trainer, load_config
@@ -290,3 +290,203 @@ def test_options_off_loss_unchanged(batch, tiny_out):
     ce, _ = policy_terms(tiny_out, batch)
     w = batch["dec_weight"].float()
     assert torch.equal(terms["policy"], torch.where(w > 0, ce, 0.0).mul(w).sum() / w.sum())
+
+
+# ---- round 2: revival, best source, resume checks, smoothing gradients ---------------------------------------------------
+def _revive_all_but_busiest(t):
+    """Force revival of every expert but the busiest one in each core block; returns the revived list."""
+    n_core, n_exp = t.mcfg.n_core, t.mcfg.n_experts
+    share = torch.zeros(n_core, n_exp)
+    share[:, 0] = 1.0
+    return t.revive_dead(share)  # moe.revive_below > 0 in the test configs
+
+
+def test_ema_reset_on_revival_after_copy_phase(tmp_path, small_batches):
+    t = _mk(_cfg("train.ema_decay=0.9", "moe.revive_below=0.5", "moe.revive_noise=0.01"), "a", tmp_path, small_batches)
+    for _ in range(3):
+        t.train_step()
+    before = {n: e.clone() for n, e in zip(t._ema_names, t.ema)}
+    done = _revive_all_but_busiest(t)
+    assert done
+    sd = t.ema_state_dict()
+    raw = dict(t.model.state_dict())
+    for j, e, src in done:
+        pre = f"backbone.core.{j}.ffn."
+        for k in raw:
+            if k.startswith(pre + f"experts.{e}."):
+                assert torch.equal(sd[k], raw[k]), k  # revived expert: shadow = revived raw
+        assert torch.equal(sd[pre + "router.weight"][e], raw[pre + "router.weight"][e])
+    revived_rows = {(j, e) for j, e, _ in done}
+    for j in range(t.mcfg.n_core):  # a non-revived expert keeps its average
+        k = f"backbone.core.{j}.ffn.experts.0.up.weight"
+        if (j, 0) not in revived_rows and k in before:
+            assert torch.equal(t.ema[t._ema_names.index(k)], before[k])
+
+
+def test_ema_revival_on_eval_step_copy_phase_best_export(tmp_path, small_batches):
+    """Copy phase (shadow == raw): revival happens before the eval; EMA eval and the best export use post-revival weights."""
+    t = _mk(_cfg("train.ema_decay=0.9", "train.ema_start_step=1000", "moe.revive_below=0.5", "optim.warmup_steps=1",
+                 "train.max_steps=3", "train.eval_every=3", "train.ckpt_every=100", "train.log_every=1"), "a", tmp_path, small_batches)
+    t.run()
+    raw = t.model.state_dict()
+    assert any("revived" in x for x in (t.run_dir / "metrics.jsonl").read_text().splitlines())
+    sd = t.ema_state_dict()
+    assert all(torch.equal(sd[k], raw[k]) for k in raw)  # shadow == raw after the revival
+    if t.best_weights == "ema" and ckpt.best_name(t.run_dir):
+        w = ckpt.load_model_weights(t.run_dir)
+        assert all(torch.equal(w[k], raw[k]) for k in raw)
+
+
+def test_interrupted_ema_best_recovered_from_saved_shadow_with_ema_off(tmp_path, small_batches, monkeypatch):
+    a = _mk(_cfg("train.ema_decay=0.5"), "a", tmp_path, small_batches)
+    for _ in range(3):
+        a.train_step()
+    want = {k: v.clone() for k, v in a.ema_state_dict().items()}
+    a.best_val = 1.0
+    monkeypatch.setattr(ckpt, "publish_best", lambda *x, **k: (_ for _ in ()).throw(OSError("boom")))
+    with pytest.raises(OSError):
+        a.save(best=True)
+    monkeypatch.undo()
+    ck = a.latest()
+    b = _mk(_cfg("train.ema_decay=0.0"), "b", tmp_path, small_batches)  # EMA now disabled (needs the override)
+    with pytest.raises(ValueError, match="ema_decay"):
+        b.load(ck)
+    b.load(ck, allow_config_change=True)
+    w = ckpt.load_model_weights(b.run_dir)
+    assert all(torch.equal(w[k], want[k]) for k in want)  # EMA weights, not raw
+    assert json.loads((ckpt.resolve_best(b.run_dir) / "config.json").read_text())["export"]["weights"] == "ema"
+    assert b.best_val == float("inf") and b.best_step is None  # selection source changed ema -> raw: baseline reset
+
+
+def test_best_baseline_kept_when_source_unchanged_and_reset_when_changed(tmp_path, small_batches):
+    a = _mk(_cfg("train.ema_decay=0.5"), "a", tmp_path, small_batches)
+    a.train_step()
+    a.best_val = 0.5
+    ck = a.save(best=True)
+    same = _mk(_cfg("train.ema_decay=0.5"), "s", tmp_path, small_batches)
+    same.load(ck)
+    assert same.best_val == 0.5 and same.best_step == 1
+    diff = _mk(_cfg("train.ema_decay=0.5", "train.best_on=\"raw\""), "d", tmp_path, small_batches)
+    with pytest.raises(ValueError, match="best_on"):
+        diff.load(ck)
+    diff.load(ck, allow_config_change=True)
+    assert diff.best_val == float("inf")
+    assert any(json.loads(x).get("event") == "best_baseline_reset" for x in diff.metrics_path.read_text().splitlines())
+
+
+def test_explicit_default_loss_matches_old_checkpoint(tmp_path, small_batches):
+    a = _mk(_cfg(), "a", tmp_path, small_batches)
+    a.train_step()
+    ck = a.save()
+    _mk(_cfg("loss.label_smoothing=0.0"), "b", tmp_path, small_batches).load(ck)
+    _mk(_cfg("loss.w_z=0.001"), "c", tmp_path, small_batches).load(ck)  # explicit default value
+    with pytest.raises(ValueError, match="loss"):
+        _mk(_cfg("loss.w_z=0.002"), "d", tmp_path, small_batches).load(ck)
+
+
+def test_missing_or_invalid_ema_state_raises_unless_overridden(tmp_path, small_batches):
+    a = _mk(_cfg("train.ema_decay=0.9"), "a", tmp_path, small_batches)
+    a.train_step()
+    ck = a.save()
+    msd, st = ckpt.load_checkpoint(ck)
+    names = list(st["ema"])
+    variants = {
+        "missing": lambda e: None,
+        "missing_name": lambda e: {k: v for k, v in e.items() if k != names[0]},
+        "extra_name": lambda e: {**e, "bogus": torch.zeros(1)},
+        "bad_shape": lambda e: {**e, names[0]: torch.zeros(1)},
+        "bad_dtype": lambda e: {**e, names[0]: e[names[0]].double()},
+    }
+    for i, (nm, f) in enumerate(variants.items()):
+        st2 = copy.deepcopy(st)
+        ema = f(st2["ema"])
+        if ema is None:
+            del st2["ema"]
+        else:
+            st2["ema"] = ema
+        out = tmp_path / f"v{i}" / "ckpt_00000001_00000001"
+        ckpt.save_checkpoint(out, msd, st2, 1, st2["config"], attempts=1)
+        b = _mk(_cfg("train.ema_decay=0.9"), f"b{i}", tmp_path, small_batches)
+        with pytest.raises(ValueError, match="EMA state"):
+            b.load(out)
+        with pytest.warns(UserWarning, match="EMA restarts"):
+            b.load(out, allow_config_change=True)
+    # same names in a different order are fine (compared as a set)
+    st3 = copy.deepcopy(st)
+    st3["ema"] = dict(reversed(list(st3["ema"].items())))
+    out = tmp_path / "ord" / "ckpt_00000001_00000001"
+    ckpt.save_checkpoint(out, msd, st3, 1, st3["config"], attempts=1)
+    c = _mk(_cfg("train.ema_decay=0.9"), "c", tmp_path, small_batches)
+    c.load(out)
+    assert all(torch.equal(x, y) for x, y in zip(a.ema, c.ema))
+
+
+def _grad(fn, *leaves):
+    for x in leaves:
+        x.grad = None
+    fn().backward()
+    return [x.grad.clone() for x in leaves]
+
+
+def test_smoothing_gradients_match_explicit_target():
+    """d/dlogits of sum_i w_i CE_s(i) == w_i (softmax - target) on the active head, exact zeros on the inactive head
+    and on zero-weight rows; includes a row with a single legal action."""
+    torch.manual_seed(3)
+    legal_sets = [[0, 3, 7, 45], [12], [1, 2, 4], [5, 6, 9], [10], [4, 8, 20]]
+    ks = torch.tensor([False, False, False, True, True, True])
+    tgt = torch.tensor([3, 12, 2, 9, 10, 8])
+    w = torch.tensor([1.0, 1.0, 0.0, 2.0, 1.0, 0.0])  # rows 2 and 5 are zero-weight decisions
+    tgt[2] = 30  # zero-weight row with an illegal target
+    mask = torch.tensor([sum(1 << a for a in ls) for ls in legal_sets], dtype=torch.int64)
+    batch = {"dec_kan_select": ks, "dec_target": tgt, "dec_mask": mask, "dec_weight": w}
+    bits = expand_dec_mask(mask)
+    pol = torch.randn(6, 46, dtype=torch.double, requires_grad=True)
+    kan = torch.randn(6, 34, dtype=torch.double, requires_grad=True)
+    eps = 0.3
+
+    def run():
+        out = {"policy": pol.masked_fill(~bits, float("-inf")), "kan_select": kan.masked_fill(~bits[:, :34], float("-inf"))}
+        ce, _, ce_s = policy_terms_ex(out, batch, eps)
+        return torch.where(w > 0, ce_s, 0.0).mul(w).sum()
+
+    gp, gk = _grad(run, pol, kan)
+    assert torch.isfinite(gp).all() and torch.isfinite(gk).all()
+    for i, ls in enumerate(legal_sets):
+        for head, g, logits in (("pol", gp, pol), ("kan", gk, kan)):
+            n = 46 if head == "pol" else 34
+            active = (not ks[i]) if head == "pol" else bool(ks[i])
+            if not active or w[i] == 0:
+                assert (g[i] == 0).all(), (i, head)  # inactive head / zero-weight decision: no gradient at all
+                continue
+            legal = [a for a in ls if a < n]
+            t = torch.zeros(n, dtype=torch.double)
+            t[int(tgt[i])] += 1 - eps
+            for a in legal:
+                t[a] += eps / len(legal)
+            p = torch.zeros(n, dtype=torch.double)
+            p[legal] = torch.softmax(logits[i, legal].detach(), -1)
+            assert torch.allclose(g[i], w[i] * (p - t), atol=1e-12), (i, head)
+            assert (g[i][[a for a in range(n) if a not in legal]] == 0).all()
+    # single legal action: the target is one-hot on it, so the gradient vanishes
+    assert (gp[1] == 0).all() and (gk[4] == 0).all()
+
+
+def test_smoothing_reuses_hard_terms(batch, tiny_out, monkeypatch):
+    """One log_softmax per head and one argmax per head for the hard and the smoothed term together."""
+    calls = {"lsm": 0, "argmax": 0}
+    real_lsm, real_am = F.log_softmax, torch.Tensor.argmax
+
+    def lsm(*a, **k):
+        calls["lsm"] += 1
+        return real_lsm(*a, **k)
+
+    def am(self, *a, **k):
+        calls["argmax"] += 1
+        return real_am(self, *a, **k)
+    monkeypatch.setattr(F, "log_softmax", lsm)
+    monkeypatch.setattr(torch.Tensor, "argmax", am)
+    policy_terms_ex(tiny_out, batch, 0.1)
+    on = dict(calls)
+    calls.update(lsm=0, argmax=0)
+    policy_terms_ex(tiny_out, batch, 0.0)
+    assert on == dict(calls) == {"lsm": 2, "argmax": 2}
