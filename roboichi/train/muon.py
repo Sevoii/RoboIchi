@@ -53,7 +53,10 @@ class BatchedMuon(Muon):
     def _validate(group, params, grads):
         if len(group["ns_coefficients"]) != 3:
             raise ValueError("Coefficients must be a tuple of exactly 3 values")
-        if group["ns_steps"] >= 100:
+        ns = group["ns_steps"]
+        if isinstance(ns, bool) or not isinstance(ns, int):
+            raise ValueError(f"ns_steps must be an integer, got {ns!r}")
+        if ns >= 100:
             raise ValueError("Number of steps must be less than 100 for computational efficiency")
         for p, g in zip(params, grads):
             if torch.is_complex(p):
@@ -90,8 +93,10 @@ class BatchedMuon(Muon):
 
             # Non-fp32 params without Nesterov: upstream's NS aliases the momentum buffer (bf16 cast is a no-op and
             # the in-place norm division rewrites the buffer), so reproduce it by delegating to torch's own step.
-            fast = [i for i, p in enumerate(params) if p.dtype == torch.float32 or nesterov]
-            slow = [i for i, p in enumerate(params) if not (p.dtype == torch.float32 or nesterov)]
+            # Zero-element matrices also take the serial path (nothing to batch; torch handles them).
+            ok = [p.numel() > 0 and (p.dtype == torch.float32 or nesterov) for p in params]
+            fast = [i for i in range(len(params)) if ok[i]]
+            slow = [i for i in range(len(params)) if not ok[i]]
             if slow:
                 _torch_muon([params[i] for i in slow], [grads[i] for i in slow], [bufs[i] for i in slow],
                             lr=lr, weight_decay=wd, momentum=mom, nesterov=nesterov,
@@ -102,7 +107,9 @@ class BatchedMuon(Muon):
             for i in fast:
                 buckets.setdefault((tuple(params[i].shape), params[i].dtype, params[i].device), []).append(i)
             for (shape, dtype, _), idx in buckets.items():
-                cap = max(1, self.workspace_bytes // (4 * shape[0] * shape[1]))
+                # Budget is in bytes of the staged tensor (its real element size). A single matrix larger than the
+                # budget still gets its own chunk (cap >= 1), i.e. its own workspace.
+                cap = max(1, self.workspace_bytes // (torch.empty((), dtype=dtype).element_size() * shape[0] * shape[1]))
                 alpha = -_adjusted_lr(lr, group["adjust_lr_fn"], shape)
                 for k in range(0, len(idx), cap):
                     ch = idx[k:k + cap]

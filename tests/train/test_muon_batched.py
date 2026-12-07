@@ -54,11 +54,12 @@ def test_matches_torch(device, nesterov, adjust):
         skip = (2, 9) if s == 3 else ()
         set_grads(a, s, device, skip)
         set_grads(b, s, device, skip)
+        before_a = [p.detach().clone() for p in a]
         before = [p.detach().clone() for p in b]
         oa.step()
         ob.step()
-        for pa, pb, p0 in zip(a, b, before):  # compare update deltas (small steps hide behind full weights)
-            torch.testing.assert_close(pb - p0, pa - p0, **dict(t, atol=t["atol"] if device == "cpu" else 5e-4))
+        for pa, pb, p0, p0a in zip(a, b, before, before_a):  # update deltas from each optimizer's own pre-step weights
+            torch.testing.assert_close(pb - p0, pa - p0a, **dict(t, atol=t["atol"] if device == "cpu" else 5e-4))
             torch.testing.assert_close(pb, pa, **t)
         for ba, bb in zip(bufs(oa, a), bufs(ob, b)):
             assert (ba is None) == (bb is None)
@@ -83,14 +84,17 @@ def test_tensor_lr_and_never_active_param(nesterov):
     assert b[frozen] not in ob.state and torch.equal(b[frozen], never)  # no state, no decay
 
 
-def test_custom_ns_settings_and_zero_grads():
+@pytest.mark.parametrize("scale", [0.0, 1e-9, 1e-4, 1.0])
+@pytest.mark.parametrize("momentum", [0.0, 0.9])
+def test_custom_ns_settings_and_zero_grads(scale, momentum):
+    # fresh state each case, so the eps clamp acts directly on the (zero / tiny) gradient-derived NS input
     cfg = dict(ns_coefficients=(3.0, -3.2, 1.2), ns_steps=3, eps=1e-3)
     a, b = make("cpu"), make("cpu")
-    oa = torch.optim.Muon(groups(a), **kw(), **cfg)
-    ob = BatchedMuon(groups(b), **kw(), **cfg)
-    for s, sc in enumerate([1.0, 0.0, 1e-9, 1.0]):
-        set_grads(a, s, "cpu", scale=sc)
-        set_grads(b, s, "cpu", scale=sc)
+    oa = torch.optim.Muon(groups(a), **kw(momentum=momentum), **cfg)
+    ob = BatchedMuon(groups(b), **kw(momentum=momentum), **cfg)
+    for s in range(2):
+        set_grads(a, s, "cpu", scale=scale)
+        set_grads(b, s, "cpu", scale=scale)
         oa.step()
         ob.step()
         for pa, pb in zip(a, b):
@@ -98,6 +102,32 @@ def test_custom_ns_settings_and_zero_grads():
             torch.testing.assert_close(pb, pa, rtol=1e-5, atol=1e-6)
         for ba, bb in zip(bufs(oa, a), bufs(ob, b)):
             torch.testing.assert_close(bb, ba, rtol=1e-5, atol=1e-6)
+
+
+def test_empty_matrix_and_float64_chunking():
+    shapes = [(0, 4), (6, 6), (6, 6)]
+    a, b = make("cpu", shapes=shapes), make("cpu", shapes=shapes)
+    oa = torch.optim.Muon(a, **kw())
+    ob = BatchedMuon(b, **kw())
+    for s in range(2):
+        set_grads(a, s, "cpu")
+        set_grads(b, s, "cpu")
+        oa.step()
+        ob.step()
+    for pa, pb in zip(a, b):
+        torch.testing.assert_close(pb, pa, rtol=1e-5, atol=1e-6)
+    # float64 staging: budget counts 8 bytes/element -> 2 matrices of 6x6 per chunk at 600 bytes, not 4
+    import roboichi.train.muon as M
+    sizes = []
+    orig = M._batched_newton_schulz
+    M._batched_newton_schulz = lambda x, *r: (sizes.append(x.shape[0]), orig(x, *r))[1]
+    try:
+        d = make("cpu", dtype=torch.float64, shapes=[(6, 6)] * 5)
+        set_grads(d, 0, "cpu")
+        BatchedMuon(d, workspace_mib=600 / 2**20, **kw()).step()
+    finally:
+        M._batched_newton_schulz = orig
+    assert sizes == [2, 2, 1]
 
 
 @pytest.mark.parametrize("device", DEV)
@@ -181,7 +211,7 @@ def test_late_group_validation_leaves_params_untouched():
     assert vec not in o.state
     assert torch.equal(vec, before[-1])
     # invalid NS settings are rejected before decay too
-    for bad in (dict(ns_steps=100), dict(ns_coefficients=(1.0, 2.0))):
+    for bad in (dict(ns_steps=100), dict(ns_steps=1.5), dict(ns_coefficients=(1.0, 2.0))):
         q = make("cpu", shapes=[(8, 8)])
         ob = BatchedMuon(q, **kw())
         ob.param_groups[0].update(bad)
