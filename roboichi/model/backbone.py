@@ -122,6 +122,7 @@ class MoEFFN(nn.Module):
                     w.uniform_(-1.0 / math.sqrt(w.shape[1]), 1.0 / math.sqrt(w.shape[1]))
         self.rh, self.impl = rh, cfg.moe_impl
         self.balance = cfg.moe_balance
+        self.bias_space = cfg.moe_bias_space
         # Non-learned selection bias (aux-loss-free balancing). Only a checkpointed buffer in "bias" mode so that
         # the default ("loss") state_dict is unchanged.
         self.register_buffer("route_bias", torch.zeros(self.n), persistent=self.balance == "bias")
@@ -273,7 +274,8 @@ class MoEFFN(nn.Module):
             key, ids = ids, ids.reshape(-1, k)  # forced / reused routing: the selection bias is not applied
         else:
             if self.balance == "bias":  # bias steers selection only; gates stay unbiased
-                sel = logits + self.route_bias if mode == "softmax" else score + self.route_bias
+                biased = logits if mode == "softmax" or self.bias_space == "logit" else score
+                sel = biased + self.route_bias
             else:  # sigmoid is monotone: rank the logits (raw scores tie when saturated at 0 or 1)
                 sel = score if mode == "softmax" else logits
             ids = sel.argmax(-1, keepdim=True) if k == 1 else sel.topk(k, dim=-1).indices  # [T, k]

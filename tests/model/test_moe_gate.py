@@ -27,7 +27,12 @@ def _ref(m, x, ids=None):
     score = logits.softmax(-1) if m.gate_mode == "softmax" else logits.sigmoid()
     outs = []
     for t in range(flat.shape[0]):
-        sel = (score[t] + (m.route_bias if m.balance == "bias" and m.gate_mode != "softmax" else 0)) if ids is None else None
+        if ids is not None:
+            sel = None
+        elif m.balance == "bias":  # the selection bias goes on the logits (softmax / bias_space="logit") or the scores
+            sel = (logits[t] if m.gate_mode == "softmax" or m.bias_space == "logit" else score[t]) + m.route_bias
+        else:
+            sel = score[t]
         chosen = sel.topk(m.k).indices.tolist() if ids is None else ids.reshape(-1, m.k)[t].tolist()
         g = score[t, chosen]
         if m.gate_mode == "sigmoid_norm":
@@ -629,3 +634,51 @@ def test_gather_composition_token_gradient_with_empty_expert_segment():
     (_RowGather.apply(xs.float() * 2, inv, order, None) * w).sum().backward()
     (x2.to(torch.bfloat16).index_select(0, order // k).float().mul(2).index_select(0, inv) * w).sum().backward()
     torch.testing.assert_close(x1.grad, x2.grad, atol=1e-2, rtol=1e-2)
+
+
+# ---- moe_bias_space: where the aux-loss-free selection bias is added (sigmoid gates) ---------------------------------
+def test_bias_space_validation():
+    with pytest.raises(ValueError, match="moe_bias_space"):
+        ModelConfig(moe_bias_space="prob")
+    assert ModelConfig().moe_bias_space == "score"  # default = original behaviour (old checkpoints)
+
+
+@pytest.mark.parametrize("space", ["score", "logit"])
+@pytest.mark.parametrize("gate", ["sigmoid", "sigmoid_norm"])
+def test_bias_space_matches_bruteforce(space, gate):
+    m = _ffn(moe_gate=gate, moe_top_k=2, n_experts=8, moe_balance="bias", moe_bias_space=space)
+    m.route_bias.copy_(torch.linspace(-0.5, 0.5, 8))
+    x = torch.randn(3, 10, D)
+    out, ids, _ = m(x)
+    logits = m.router(x.reshape(-1, D)).float()
+    base = logits if space == "logit" else logits.sigmoid()
+    want = (base + m.route_bias).topk(2, -1).indices
+    assert torch.equal(ids.reshape(-1, 2), want)
+    torch.testing.assert_close(out, _ref(m, x), atol=1e-5, rtol=1e-5)
+    # gates are never biased: sigmoid_norm gates renormalise the chosen unbiased scores
+    if gate == "sigmoid_norm":
+        s_ = logits.sigmoid().gather(1, want)
+        torch.testing.assert_close(s_ / s_.sum(-1, keepdim=True), torch.softmax(torch.nn.functional.logsigmoid(logits).gather(1, want), -1))
+
+
+def test_bias_space_saturated_scores_do_not_herd():
+    """Saturated (very negative) logits: a small bias on the sigmoid scores sends every token to the highest-bias
+    expert (tuning_results §10.1); on the logits it only nudges the router's own ranking."""
+    torch.manual_seed(1)
+    x = torch.randn(4, 16, D)
+    x[..., 0] = 50.0  # a constant input direction the router maps to logit ~ -50 for every expert
+    picks = {}
+    for space in ("score", "logit"):
+        m = _ffn(moe_gate="sigmoid_norm", moe_top_k=2, n_experts=8, moe_balance="bias", moe_bias_space=space)
+        with torch.no_grad():
+            m.router.weight.copy_(torch.randn(8, D) * 0.1)
+            m.router.weight[:, 0] = -1.0
+            m.route_bias.zero_()
+            m.route_bias[0] = 0.02
+        _, ids, _ = m(x)
+        picks[space] = ids.reshape(-1, 2)
+        logits = m.router(x.reshape(-1, D)).float()
+    assert (logits.sigmoid() < 1e-15).all()
+    assert (picks["score"] == 0).any(-1).all()  # herding: expert 0 is in every token's top-2
+    assert torch.equal(picks["logit"], (logits + m.route_bias).topk(2, -1).indices)
+    assert (picks["logit"] == 0).any(-1).float().mean() < 0.6  # the router's ranking still decides

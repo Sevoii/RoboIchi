@@ -281,3 +281,10 @@ def test_legacy_training_checkpoint_resume_fails_before_state_mutation(tmp_path,
     # warm start from the same weights works
     res = b.model.load_state_dict(ckpt.load_model_weights(ck))
     assert not res.missing_keys and not res.unexpected_keys
+
+
+def test_resume_requires_same_bias_space(tmp_path, small_batches):
+    base = ("model.moe_gate=\"sigmoid_norm\"", "model.moe_top_k=2", "moe.balance=\"bias\"")
+    ck = _mk(_cfg(*base), "a", tmp_path, small_batches).save()
+    with pytest.raises(ValueError, match="moe_bias_space"):
+        _mk(_cfg(*base, "model.moe_bias_space=\"logit\""), "b", tmp_path, small_batches).load(ck)

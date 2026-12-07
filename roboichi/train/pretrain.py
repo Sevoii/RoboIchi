@@ -736,7 +736,7 @@ class Trainer:
         if mine is not None and saved_index != mine:
             raise ValueError(f"cannot resume: dataset index changed: saved {saved_index!r} != current {mine!r}")
 
-    ROUTING_KEYS = ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div", "n_experts")
+    ROUTING_KEYS = ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div", "n_experts", "moe_bias_space")
 
     def check_routing_config(self, saved):
         """Routing options change behaviour without changing weight shapes; resuming across a change would silently mix

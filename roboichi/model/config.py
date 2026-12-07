@@ -32,6 +32,10 @@ class ModelConfig:
     moe_gate: str = "softmax"   # "softmax": prob of chosen expert(s); "sigmoid": s_i = sigmoid(logit_i);
     #                             "sigmoid_norm": sigmoid scores renormalised over the chosen top-k (needs moe_top_k >= 2)
     moe_top_k: int = 1          # routed experts per token
+    moe_bias_space: str = "score"  # moe_balance="bias" with a sigmoid gate: add the selection bias to the sigmoid
+    #                                "score" (original; the bias dominates saturated scores and herds tokens, see
+    #                                docs/plans/tuning_results.md §10.1) or to the "logit" (same ranking as scaling the
+    #                                odds; gates stay unbiased). Softmax gates always bias the logits.
     moe_route_scale: float = 1.0  # multiplies the summed routed output
     moe_expert_div: int = 1     # routed expert hidden = expert_hidden // moe_expert_div (shared expert unchanged)
     moe_impl: str = "auto"      # routed-expert compute: "auto" | "grouped" (torch._grouped_mm) | "padded" (bmm) | "looped" (reference)
@@ -40,6 +44,8 @@ class ModelConfig:
     def __post_init__(self):
         if self.moe_balance not in ("loss", "bias"):
             raise ValueError(f"moe_balance must be 'loss' or 'bias', got {self.moe_balance!r}")
+        if self.moe_bias_space not in ("score", "logit"):
+            raise ValueError(f"moe_bias_space must be 'score' or 'logit', got {self.moe_bias_space!r}")
         if self.moe_impl not in ("auto", "grouped", "padded", "looped"):
             raise ValueError(f"moe_impl must be 'auto', 'grouped', 'padded' or 'looped', got {self.moe_impl!r}")
         self.q_range = tuple(self.q_range)
