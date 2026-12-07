@@ -82,3 +82,7 @@ Out of scope: arena wrapper for the model, Mortal-hard labels, Q targets, RL.
   (resume RNG, window-normalised accumulation, next-token sources, kan-select metric, LR on skips, NaN val) fixed;
   re-review: index identity on resume, max_minutes on skips + 3 low fixed. 25 tests pass. Merged to master.
   Open: run-size choice (base sub-epoch vs mid-size), LR/aux-weight sweeps on proxy, torch.compile untested.
+- 2026-12-06: the sweeps are done (`tuning_results.md`).
+  - `torch.compile` works under WSL/Linux (+23% base, about 30k tok/s), so a base epoch is now about 42 h.
+  - MoE gate options are being added on `wp/moegate`.
+  - Still open: the run-size choice for the real pretraining run.

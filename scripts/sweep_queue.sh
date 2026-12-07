@@ -1,0 +1,30 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Remaining sweeps in WSL, torch.compile on, daytime limits. usage: scripts/sweep_queue.sh RUN... (run in WSL; gate_* runs need the wp/moegate options)
+cd ~/RoboIchi && . .venv/bin/activate
+IDX=$HOME/RoboIchi/data/index/games.npz
+COMMON=(--set train.compile=true --set system.low_priority=true --set system.torch_threads=4
+        --set data.index_path=\"$IDX\"
+        --set loss.w_next_kind=0.1 --set loss.w_next_actor=0.04 --set loss.w_next_tile=0.04 --set loss.w_tenpai=0.1
+        --set loss.w_waits=0.1 --set loss.w_shanten=0.1 --set loss.w_outcome=0.1)
+PROXY=(--config configs/proxy.toml --set train.tokens_per_step=32768 --set train.max_steps=3051 --set train.eval_every=305
+       --set train.ckpt_every=3051 --set optim.warmup_steps=305 --set optim.lr_adamw=4e-3 --set optim.lr_muon=4e-3)
+run() { name=$1; shift; echo "$(date +%T) start $name"
+  python -u -m roboichi.train.pretrain --name sweep_$name "${COMMON[@]}" "$@" > runs/sweep_$name.log 2>&1
+  echo "$(date +%T) end $name rc=$? $(grep 'eval step' runs/sweep_$name.log | tail -1)"; }
+mkdir -p runs
+for r in "$@"; do case $r in
+  base_lr2) run base_lr2 --config configs/base.toml --set optim.lr_adamw=2e-3 --set optim.lr_muon=2e-3 \
+      --set train.tokens_per_step=65536 --set train.max_steps=650 --set train.eval_every=65 --set train.ckpt_every=650 \
+      --set optim.warmup_steps=65 --set train.max_minutes=40 ;;
+  base_lr1) run base_lr1 --config configs/base.toml --set optim.lr_adamw=1e-3 --set optim.lr_muon=1e-3       --set train.tokens_per_step=65536 --set train.max_steps=650 --set train.eval_every=65 --set train.ckpt_every=650       --set optim.warmup_steps=65 --set train.max_minutes=40 ;;
+  moe_e) run moe_e "${PROXY[@]}" --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0 --set moe.balance=\"bias\" --set moe.bias_update=0.02 ;;
+  moe_a) run moe_a "${PROXY[@]}" ;;
+  gate_a) run gate_a "${PROXY[@]}" --set model.moe_gate=\"sigmoid\" --set model.moe_top_k=1 --set model.n_experts=8 --set moe.balance=\"bias\" --set moe.bias_update=0.02 --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0.0 --set loss.w_z=1e-4 ;;
+  gate_b) run gate_b "${PROXY[@]}" --set model.moe_gate=\"sigmoid_norm\" --set model.moe_top_k=4 --set model.n_experts=32 --set model.moe_expert_div=4 --set model.moe_route_scale=1.0 --set moe.balance=\"bias\" --set moe.bias_update=0.02 --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0.0 --set loss.w_z=1e-4 ;;
+  moe_b) run moe_b "${PROXY[@]}" --set moe.router_optimizer=\"adamw\" --set moe.router_wd=0 ;;
+  moe_c) run moe_c "${PROXY[@]}" --set loss.w_lb=0.001 ;;
+  moe_d) run moe_d "${PROXY[@]}" --set moe.balance=\"bias\" --set moe.bias_update=0.02 ;;
+  *) echo "unknown $r" ;;
+esac; done
+echo QUEUE_DONE

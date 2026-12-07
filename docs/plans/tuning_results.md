@@ -1,0 +1,168 @@
+# Tuning results (2026-12-06)
+
+Results of the T sweeps in `tuning_plan.md`, plus the base-model LR transfer check and the MoE specialization arm.
+
+Per-run data:
+- Windows runs: `runs/sweep_<name>/metrics.jsonl` and `runs/sweep_<name>.log` in the Windows repo.
+- WSL runs: `~/RoboIchi/runs/...` inside WSL Ubuntu.
+
+## Setup common to all runs
+
+- **Fixed token budgets.** Proxy runs train on 100M tokens. Base runs train on about 42.6M tokens (650 steps of 65,536 tokens).
+- **Fixed seed (0).** The val subset is fixed too: 16 eval batches of the val split, 83,967 decisions for the proxy and 48,292 for base.
+- **Schedule.** Warmup is 10% of steps, then cosine decay to a final LR ratio of 0.1.
+- **Day-time limits.** Below-normal priority (`nice` 10 on Linux), 4 torch threads and 4 loader workers.
+- **Metrics.** "NLL" is the weighted policy NLL on val. "acc_w" is the weighted accuracy.
+- **Platforms.**
+  - Windows runs: eager mode, bf16, RTX 3060.
+  - WSL runs: Ubuntu, `torch.compile` on. On a fixed batch the losses match eager to bf16 noise (see below).
+- **Muon LR and AdamW LR are always scaled together.** "LR 4e-3" means `optim.lr_muon = optim.lr_adamw = 4e-3`. The old default was 1e-3.
+- **Aux ×2.** It means all seven aux weights doubled (next_kind 0.1, next_actor 0.04, next_tile 0.04, tenpai 0.1, waits 0.1, shanten 0.1, outcome 0.1); `w_lb` and `w_z` are unchanged.
+
+Column legend for the tables below:
+- **w1 / w2**: accuracy on weight-1 and weight-2 decisions.
+- **riichi / push / call / near**: accuracy within those decision classes.
+- **ent**: per-token router entropy for the two core MoE blocks. The maximum for 8 experts is ln 8 = 2.08.
+
+## 1. Proxy: learning rate
+
+Tokens per step 131,072, aux ×1, Windows.
+
+| Run | LR | NLL | acc_w | w1 | w2 | riichi | push | call | near | ent |
+|---|---|---|---|---|---|---|---|---|---|---|
+| lr0.5 | 5e-4 | 0.9768 | 0.668 | 0.621 | 0.682 | 0.586 | 0.457 | 0.874 | 0.639 | 1.82/1.82 |
+| lr1 | 1e-3 | 0.7601 | 0.730 | 0.667 | 0.748 | 0.612 | 0.626 | 0.891 | 0.703 | 1.62/1.60 |
+| lr2 | 2e-3 | 0.6503 | 0.762 | 0.689 | 0.782 | 0.644 | 0.697 | 0.902 | 0.744 | 1.66/1.70 |
+| **lr4** | **4e-3** | **0.6130** | **0.771** | 0.697 | 0.792 | 0.658 | 0.710 | 0.906 | 0.757 | 1.97/1.90 |
+| lr8 | 8e-3 | 0.6319 | 0.766 | 0.693 | 0.787 | 0.646 | 0.703 | 0.904 | 0.751 | 1.95/1.90 |
+
+- The optimum is bracketed at 4e-3 (lr8 is worse).
+- The higher the LR, the closer the router gets to uniform: entropy 1.6 at 1e-3, about 1.95 at 4e-3 and above.
+
+## 2. Proxy: tokens per optimizer step
+
+LR 4e-3, Windows.
+
+| Run | Tokens/step | Steps | NLL | acc_w | Notes |
+|---|---|---|---|---|---|
+| tps262 | 262,144 | 381 | 0.7056 | 0.746 | |
+| lr4 | 131,072 | 762 | 0.6130 | 0.771 | |
+| tps65 | 65,536 | 1525 | 0.5729 | 0.783 | aux ×1 |
+| **tps32** | **32,768** | **3051** | **0.5517** | **0.791** | aux ×2 (runner added this point after 65k won) |
+
+- Smaller steps win at a fixed 100M-token budget. A fixed budget rewards more optimizer updates, so this likely does not transfer to long runs. Base was kept at 65k tokens/step (see §4).
+- 32k sits at the edge of the swept range.
+
+## 3. Proxy: aux-loss weight multiplier
+
+LR 4e-3, 65,536 tokens/step, Windows.
+
+| Run | Aux × | NLL | acc_w | riichi | push |
+|---|---|---|---|---|---|
+| aux0 | 0 | 0.5923 | 0.778 | 0.674 | 0.714 |
+| aux0.5 | 0.5 | 0.5779 | 0.782 | 0.693 | 0.720 |
+| tps65 | 1 | 0.5729 | 0.783 | 0.690 | 0.724 |
+| **aux2** | **2** | **0.5703** | **0.784** | 0.710 | 0.725 |
+
+- The aux heads help: dropping them costs about 0.02 NLL.
+- ×2 beats ×1 by only 0.0026, which is likely within noise.
+- ×2 was carried forward.
+
+## 4. Base transfer check
+
+Base preset (76M total / 43M active params), 65,536 tokens/step, 650 steps (about 42.6M tokens), aux ×2.
+
+| Run | LR | Platform | NLL | acc_w | riichi | push | ent | gate mean | MI(kind) norm | tok/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| base_lr1 | 1e-3 | WSL + compile | 0.6751 | 0.754 | 0.622 | 0.681 | 1.88/1.77 | 0.27/0.34 | 0.22/0.25 | 29.6k |
+| **base_lr2** | **2e-3** | WSL + compile | **0.6248** | **0.768** | 0.668 | 0.707 | 2.04/2.03 | 0.17/0.19 | 0.12/0.16 | 29.7k |
+| base_lr4 | 4e-3 | Windows eager | 0.6366 | 0.764 | 0.658 | 0.697 | 2.02/2.04 | – | – | 22.7k |
+
+- **The proxy LR does not fully transfer.** Base is best at 2e-3, half the proxy optimum, and that optimum is bracketed by 1e-3 and 4e-3.
+- **Recommended base LR is 2e-3** for both Muon and AdamW. Recheck it if the run length or tokens/step change a lot.
+- **The 4e-3 run was stable:** max grad norm 3.9, no skipped steps.
+- **base_lr4 val NLL every ~4.3M tokens:** 1.198, 1.087, 0.953, 0.848, 0.778, 0.730, 0.695, 0.670, 0.649, 0.637.
+- **Lower LR gives a less uniform router:** higher gate mean and higher MI. This supports the view that a high LR flattens the router (§5).
+
+## 5. MoE specialization arm
+
+Proxy, LR 4e-3, 32,768 tokens/step, aux ×2, WSL + compile.
+
+Metrics, per core block:
+- `ent`: per-token router entropy (max 2.08).
+- `MI(kind)`: MI(expert; token kind) / H(kind).
+- `MI(dec)`: MI(expert; decision class) in nats.
+- `gate`: mean gate value of the chosen expert.
+
+| Run | Change vs baseline | NLL | acc_w | ent | MI(kind) | MI(dec) | gate |
+|---|---|---|---|---|---|---|---|
+| tps32 (Windows) | same config as moe_a, pre-merge code, eager | 0.5517 | 0.791 | 2.04/2.03 | – | – | – |
+| moe_a | baseline (router on Muon, Switch balance loss w_lb 0.01, w_z 0.001) | 0.5504 | 0.791 | 2.04/2.04 | 0.15/0.15 | 0.08/0.11 | 0.16/0.16 |
+| moe_b | router on AdamW, router wd 0 | 0.5507 | 0.792 | 2.02/1.98 | **0.25/0.21** | 0.04/0.32 | 0.18/0.20 |
+| moe_c | w_lb 0.001 | 0.5508 | 0.791 | 2.05/1.98 | 0.17/0.20 | 0.17/0.10 | 0.16/0.19 |
+| moe_d | bias balancing (u 0.02), no Switch loss | **0.5494** | **0.792** | 1.89/1.77 | 0.13/0.18 | 0.11/0.18 | 0.16/0.16 |
+| moe_e | b + d | 0.5513 | 0.792 | **1.49/1.72** | 0.17/0.24 | 0.09/0.15 | 0.13/0.21 |
+
+Findings:
+- **The tps32 and moe_a runs agree to 0.0013 NLL** despite different platforms, code versions and compile. This is a rough measure of run-to-run noise.
+- **NLL does not move.** All variants are within 0.002 NLL, which is noise.
+- **Specialization moves only modestly.**
+  - moe_b (router on AdamW) gives the highest MI with token kind.
+  - Bias balancing (d, e) gives the sharpest routing.
+- **Root cause: the gate.** The block computes `out = shared(x) + gate * routed(x)`, with gate = the chosen expert's softmax probability. The probability is about 1/8, and the measured gate mean is 0.13–0.21.
+  - The routed expert enters at about 1/6 strength next to an equal-size, always-on shared expert.
+  - The router learns only through that small gate value.
+  - The Switch balance loss, z-loss and Muon's orthogonalized updates all push the router towards uniform.
+- **This motivates the gate experiments (§6).**
+  - The user wants the large shared expert kept, since it carries general mahjong knowledge.
+  - Sigmoid gates and finer-grained experts are the levers to try.
+
+## 6. Gate / fine-grained experts (in progress)
+
+Code is on branch `wp/moegate` (commit 9205e93) and is under Codex review.
+
+New `ModelConfig` options, all defaults equal to the old behaviour:
+- `moe_gate`: `softmax` | `sigmoid` | `sigmoid_norm`. `sigmoid_norm` normalizes over the chosen top-k and needs k ≥ 2, because with k = 1 the gate is identically 1 and the router gets no gradient.
+- `moe_top_k`.
+- `moe_route_scale`.
+- `moe_expert_div`: routed expert width = shared width / div.
+
+The selection bias is never applied to gate values. With k > 1, loads are normalized so fractions sum to 1.
+
+Runs, using the same proxy settings as §5 plus bias balancing (u 0.02), router on AdamW with wd 0, and w_z 1e-4:
+- `gate_a`: 8 experts, top-1, `sigmoid` gate.
+- `gate_b`: 32 experts, top-4, `sigmoid_norm`, `moe_expert_div=4`. Active compute and total params equal 8 × top-1. The shared expert is unchanged.
+
+Results: TODO.
+
+## Recommended settings so far
+
+| Setting | Proxy (100M-token regime) | Base |
+|---|---|---|
+| lr_muon = lr_adamw | 4e-3 | **2e-3** |
+| tokens per step | 32,768 | 65,536 (larger is likely better for long runs; not swept on base) |
+| aux weights | ×2 | ×2 |
+| warmup | 10% of steps | 10% of steps |
+| MoE | pending §6 | pending §6 |
+| torch.compile | on (WSL) | on (WSL) |
+
+- No instability appeared on any axis, so the optional warmup / final-LR axis (plan step 4) was skipped.
+- The configs are not updated yet. They will be updated once §6 is in.
+
+## Speed (RTX 3060)
+
+Same code and settings in each comparison:
+
+| Setting | Windows eager | WSL eager | WSL + `torch.compile` |
+|---|---|---|---|
+| proxy, 32k tok/batch, train tok/s | 80.8k | – | 108.8k (bench), about 113k in runs |
+| base, 16k tok/batch, train tok/s | 23.0–24.2k | 23.0k | 28.3k (bench), about 29.7k in runs |
+| base peak memory | 7.1 GB | 7.1 GB | 6.2 GB |
+
+- The fixed-batch loss check was eager vs compile in WSL with `scripts/bench_speed.py --losses`. Every loss term and the grad norm agree to about 1e-6 relative.
+- No recompiles appeared in the logs.
+- A 100M-token proxy run still takes 22–25 min wall time, because of 10 eval passes and compile warmup.
+
+GPU time used so far:
+- About 4.5 h on Windows: 11 proxy runs plus base_lr4.
+- About 3 h in WSL: 2 base runs plus 5 MoE runs.

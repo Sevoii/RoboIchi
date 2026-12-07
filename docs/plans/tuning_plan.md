@@ -64,3 +64,17 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
   est. +25-35% base (user decision). Day limits (below-normal priority, 4 threads, 4 workers) cost ~0. Bias balancing
   needs u ~0.01-0.02 (1e-3 too slow from the skewed init). Codex review: 2 high (empty-expert Muon updates, bias on
   skipped steps) + mediums fixed; 45 tests pass on GPU. Merged to master. Next: T sweeps (daytime limits).
+- 2026-12-06: T sweeps done (Sonnet runner on Windows, then coordinator in WSL). Full tables: `tuning_results.md`.
+  - **Proxy:**
+    - LR 4e-3 (4x; bracketed by 8x).
+    - 32k tokens/step best at the 100M-token budget (65k within 0.02).
+    - aux x2 (within noise of x1; x0 is clearly worse).
+  - **Base transfer:** LR 2e-3 best (1e-3 0.675, 2e-3 0.625, 4e-3 0.637 NLL at 42.6M tokens), so the proxy LR does not fully transfer.
+  - **MoE arm** (router on AdamW, w_lb 0.001, bias balancing, b+d): all tie on NLL (within 0.002).
+    - Specialization moves only modestly.
+    - Root cause: the softmax top-1 gate (~0.16) scales the routed expert down next to an equal-size shared expert.
+  - **Platform:** moved to WSL Ubuntu for torch.compile (+35% proxy, +23% base; losses identical), see `docs/wsl_setup.md`.
+- 2026-12-06: plan step 3c (gate / fine-grained experts).
+  - Branch `wp/moegate` (Sonnet; Codex review): `moe_gate` sigmoid / sigmoid_norm, `moe_top_k`, `moe_route_scale`, `moe_expert_div`. The shared expert is kept at full size (user: it holds general knowledge).
+  - Runs: `gate_a` = 8 experts, top-1, sigmoid; `gate_b` = 32 experts, top-4, sigmoid_norm, div 4. Both with bias balancing, router on AdamW with wd 0, w_z 1e-4.
+  - Then: update configs, then the Mortal-vs-ours human-agreement benchmark.
