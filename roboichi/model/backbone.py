@@ -184,7 +184,7 @@ class MoEFFN(nn.Module):
         order, inv, offs, rows, cache = route
         if "pad" not in cache:
             bucket = self.PAD_BUCKET
-            C = max(bucket, -(-int(rows.max()) // bucket) * bucket)
+            C = -(-int(rows.max()) // bucket) * bucket  # (a data-dependent int: needs capture_scalar_outputs under compile)
             N = order.numel()
             pos = torch.arange(N, device=order.device)
             se = torch.searchsorted(offs.long(), pos, right=True)  # expert of each sorted position
