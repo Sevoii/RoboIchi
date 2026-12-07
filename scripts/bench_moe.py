@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Isolated MoEFFN fwd+bwd micro-benchmark: python scripts/bench_moe.py [--profile] [--compile] [--impls grouped,padded,looped]."""
 import argparse
+import ast
 import time
 
 import torch
@@ -20,7 +21,12 @@ def main():
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--iters", type=int, default=20)
     a = ap.parse_args()
-    kw = {k: eval(v) for k, v in (s.split("=", 1) for s in a.set)}
+    def lit(v):
+        try:
+            return ast.literal_eval(v)
+        except (ValueError, SyntaxError):
+            return v
+    kw = {k: lit(v) for k, v in (s.split("=", 1) for s in a.set)}
     cfg = preset(a.preset, **kw)
     dev = "cuda"
     torch.manual_seed(0)
