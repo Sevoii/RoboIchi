@@ -173,3 +173,141 @@ def compute_stats(ranks: np.ndarray, scores: np.ndarray, assignment: Sequence[Se
         for key, metric in (("avg_pts", pts), ("avg_rank", rk), ("score_delta", delta)):
             paired[key] = paired_metric(per_seed(metric, 0) - per_seed(metric, 1))
     return agents, paired
+
+
+# ======================================================================================================================
+# Duplicate-group statistics for ``roboichi.arena.match`` (bootstrap over walls)
+# ======================================================================================================================
+FEATURES = ("avg_rank", "avg_pts", "score_delta", "rank1", "rank2", "rank3", "rank4", "top2")
+
+
+def stable_dan(rank1, rank2, rank4):
+    """Approximate Tenhou *stable dan* (Houou room): the dan at which the expected point change per game is zero.
+
+    Houou points: 1st +90, 2nd +45, 3rd 0, 4th -135 at 7-dan, growing by 30 per dan (8-dan -165, 9-dan -195, ...).
+    Zero expectation: ``90 p1 + 45 p2 = pen(dan) * p4`` with ``pen(dan) = 135 + 30 (dan - 7)``, hence
+    ``dan = 7 + ((90 p1 + 45 p2) / p4 - 135) / 30``. This is an APPROXIMATION (point table from public descriptions,
+    no promotion thresholds or rating terms, assumes the table of Houou opponents); read it as a monotone, comparable
+    strength index, not as a real Tenhou rating. Arrays are broadcast; ``p4 == 0`` gives ``inf`` / nan.
+    """
+    r1, r2, r4 = (np.asarray(x, dtype=np.float64) for x in (rank1, rank2, rank4))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return 7.0 + ((90.0 * r1 + 45.0 * r2) / r4 - 135.0) / 30.0
+
+
+def group_features(ranks, scores, seating, agent: int, weights: Sequence[float] = HOUOU_WEIGHTS) -> np.ndarray:
+    """Per-wall (duplicate group) feature means of one agent.
+
+    ranks / scores: [G, R, 4] (rank 1-4, final score) for G walls and R seat rotations; seating: [R, 4] agent index per
+    (rotation, seat). The agent's instances are all (rotation, seat) with ``seating == agent``; each wall has the same
+    number m of them, so the mean over walls of the returned rows equals the instance mean over all games.
+    Returns float64 [G, len(FEATURES)]: avg rank, avg placement points (`weights`), avg score - 25000, P(1st), P(2nd),
+    P(3rd), P(4th), P(top 2).
+    """
+    ranks, scores, seating = np.asarray(ranks), np.asarray(scores), np.asarray(seating)
+    m = seating == agent
+    if not m.any():
+        raise ValueError(f"agent {agent} never sits")
+    r = ranks[:, m].astype(np.int64)  # [G, m]
+    s = scores[:, m].astype(np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    cols = [r.mean(1), w[r - 1].mean(1), (s - START_SCORE).mean(1)]
+    cols += [(r == k).mean(1) for k in (1, 2, 3, 4)] + [(r <= 2).mean(1)]
+    return np.stack(cols, axis=1)
+
+
+def bootstrap_means(F: np.ndarray, n_boot: int = 2000, seed: int = 0, chunk: int = 256) -> np.ndarray:
+    """Means of `n_boot` resamples (with replacement) of the *rows* (walls) of F [G, K] -> [n_boot, K]."""
+    F = np.asarray(F, dtype=np.float64)
+    G = len(F)
+    rng = np.random.default_rng(seed)
+    out = np.empty((n_boot, F.shape[1]))
+    for a in range(0, n_boot, chunk):
+        b = min(a + chunk, n_boot)
+        out[a:b] = F[rng.integers(0, G, size=(b - a, G))].mean(1)
+    return out
+
+
+def _summ(point, boots, ci):
+    lo, hi = np.nanpercentile(boots, [100 * (1 - ci) / 2, 100 * (1 + ci) / 2], axis=0)
+    return {"mean": point, "ci_low": lo, "ci_high": hi, "se": np.nanstd(boots, axis=0, ddof=1)}
+
+
+def summarize(F: np.ndarray, n_boot: int = 2000, seed: int = 0, ci: float = 0.95) -> Dict[str, dict]:
+    """Point estimates and percentile-bootstrap CIs (over walls) of every feature of F plus ``stable_dan``."""
+    F = np.asarray(F, dtype=np.float64)
+    point = F.mean(0)
+    boots = bootstrap_means(F, n_boot, seed) if len(F) > 1 else np.tile(point, (2, 1))
+    s = _summ(point, boots, ci)
+    out = {k: {q: float(s[q][i]) for q in s} for i, k in enumerate(FEATURES)}
+    i1, i2, i4 = FEATURES.index("rank1"), FEATURES.index("rank2"), FEATURES.index("rank4")
+    dp = stable_dan(point[i1], point[i2], point[i4])
+    db = stable_dan(boots[:, i1], boots[:, i2], boots[:, i4])
+    db = np.where(np.isfinite(db), db, np.nan)
+    if np.isfinite(db).sum() > 1:
+        lo, hi = np.nanpercentile(db, [100 * (1 - ci) / 2, 100 * (1 + ci) / 2])
+        out["stable_dan"] = {"mean": float(dp), "ci_low": float(lo), "ci_high": float(hi), "se": float(np.nanstd(db, ddof=1))}
+    else:
+        out["stable_dan"] = {"mean": float(dp), "ci_low": float("nan"), "ci_high": float("nan"), "se": float("nan")}
+    return out
+
+
+def match_stats(ranks, scores, seating, names: Sequence[str], weights: Sequence[float] = HOUOU_WEIGHTS,
+                n_boot: int = 2000, seed: int = 0, ci: float = 0.95) -> dict:
+    """Statistics of a duplicate match (ranks / scores [G, R, 4], seating [R, 4] agent indices into `names`).
+
+    ``agents[name]``: per feature ``mean, ci_low, ci_high, se`` (bootstrap over the G walls, not over single games), plus
+    ``instances``. ``diff[f"{a} - {b}"]``: paired per-wall differences of every pair of agents that both sit
+    (bootstrap of the per-wall difference, same wall resamples). The mean of a feature is the plain mean over all
+    instances of the agent.
+    """
+    ranks, scores, seating = np.asarray(ranks), np.asarray(scores), np.asarray(seating)
+    G = ranks.shape[0]
+    feats = {i: group_features(ranks, scores, seating, i, weights) for i in range(len(names)) if (seating == i).any()}
+    res = {"n_walls": int(G), "n_games": int(G * ranks.shape[1]), "n_boot": n_boot, "ci": ci, "weights": [float(x) for x in weights],
+           "agents": {}, "diff": {}}
+    for i, F in feats.items():
+        d = summarize(F, n_boot, seed, ci)
+        d["instances"] = int(G * (seating == i).sum())
+        d["rank_dist"] = [d[f"rank{k}"]["mean"] for k in (1, 2, 3, 4)]
+        res["agents"][names[i]] = d
+    ids = sorted(feats)
+    for ai, a in enumerate(ids):
+        for b in ids[ai + 1:]:
+            D = feats[a] - feats[b]
+            point = D.mean(0)
+            boots = bootstrap_means(D, n_boot, seed) if G > 1 else np.tile(point, (2, 1))
+            s = _summ(point, boots, ci)
+            res["diff"][f"{names[a]} - {names[b]}"] = {
+                k: {q: float(s[q][j]) for q in s} for j, k in enumerate(FEATURES)}
+    return res
+
+
+def required_walls(sigma: float, half_width: float, z: float = Z95) -> int:
+    """Walls (duplicate groups) needed so that a normal-approximation CI of a mean with per-wall std `sigma` has
+    half-width `half_width`: ``ceil((z sigma / half_width)^2)``."""
+    return int(math.ceil((z * sigma / half_width) ** 2))
+
+
+def format_markdown(stats: dict, title: str = "Match") -> str:
+    """Markdown tables of `match_stats` output."""
+    ag = stats["agents"]
+    f = lambda d, p=3: f"{d['mean']:.{p}f} [{d['ci_low']:.{p}f}, {d['ci_high']:.{p}f}]"  # noqa: E731
+    pc = lambda d: f"{100 * d['mean']:.1f}% [{100 * d['ci_low']:.1f}, {100 * d['ci_high']:.1f}]"  # noqa: E731
+    L = [f"### {title}", "",
+         f"{stats['n_walls']} walls, {stats['n_games']} games; {int(100 * stats['ci'])}% bootstrap CI over walls "
+         f"({stats['n_boot']} resamples). Placement points {stats['weights']}.", "",
+         "| agent | instances | avg rank | avg pts | score d | 1st | 2nd | 3rd | 4th | top2 | stable dan (approx) |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for n, d in ag.items():
+        L.append(f"| {n} | {d['instances']} | {f(d['avg_rank'])} | {f(d['avg_pts'], 1)} | {f(d['score_delta'], 0)} | "
+                 f"{pc(d['rank1'])} | {pc(d['rank2'])} | {pc(d['rank3'])} | {pc(d['rank4'])} | {pc(d['top2'])} | "
+                 f"{f(d['stable_dan'], 2)} |")
+    for k, d in stats["diff"].items():
+        L += ["", f"Paired difference per wall, {k}:", "",
+              "| metric | mean [CI] |", "|---|---|"]
+        for m in ("avg_rank", "avg_pts", "score_delta", "rank1", "rank4"):
+            sig = " *" if d[m]["ci_low"] > 0 or d[m]["ci_high"] < 0 else ""
+            L.append(f"| {m} | {f(d[m], 3 if m != 'score_delta' else 0)}{sig} |")
+        L.append("\n(* = CI excludes 0)")
+    return "\n".join(L)
