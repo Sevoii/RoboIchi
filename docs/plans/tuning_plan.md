@@ -78,3 +78,8 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
   - Branch `wp/moegate` (Sonnet; Codex review): `moe_gate` sigmoid / sigmoid_norm, `moe_top_k`, `moe_route_scale`, `moe_expert_div`. The shared expert is kept at full size (user: it holds general knowledge).
   - Runs: `gate_a` = 8 experts, top-1, sigmoid; `gate_b` = 32 experts, top-4, sigmoid_norm, div 4. Both with bias balancing, router on AdamW with wd 0, w_z 1e-4.
   - Then: update configs, then the Mortal-vs-ours human-agreement benchmark.
+- 2026-12-06 (night): gate results (`tuning_results.md` §6).
+  - `gate_b` is the best run so far: NLL 0.5424 vs 0.5494, well balanced, highest MI with decision class. It costs 37% throughput (72k vs 114k tok/s).
+  - `gate_a` collapsed to about 4 of 8 experts per block, with NLL unchanged.
+  - The Codex review requested changes (sigmoid underflow, resume config check, plus low items). The fixes are with the Sonnet coder.
+  - Open: whether gate_b's quality is worth the speed cost, given the dispatch is not yet optimised for 32 narrow experts.

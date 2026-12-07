@@ -117,7 +117,7 @@ Findings:
   - The user wants the large shared expert kept, since it carries general mahjong knowledge.
   - Sigmoid gates and finer-grained experts are the levers to try.
 
-## 6. Gate / fine-grained experts (in progress)
+## 6. Gate / fine-grained experts
 
 Code is on branch `wp/moegate` (commit 9205e93) and is under Codex review.
 
@@ -133,7 +133,54 @@ Runs, using the same proxy settings as §5 plus bias balancing (u 0.02), router 
 - `gate_a`: 8 experts, top-1, `sigmoid` gate.
 - `gate_b`: 32 experts, top-4, `sigmoid_norm`, `moe_expert_div=4`. Active compute and total params equal 8 × top-1. The shared expert is unchanged.
 
-Results: TODO.
+Results (proxy, 100M tokens, WSL + compile):
+
+| Run | NLL | acc_w | riichi | push | call | near | ent (tok) | ent (mean dist) | MI(kind) norm | MI(dec) | gate | tok/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| moe_d (best §5) | 0.5494 | 0.792 | 0.717 | 0.736 | 0.918 | 0.786 | 1.89/1.77 | 1.92/1.85 | 0.13/0.18 | 0.11/0.18 | 0.16/0.16 | 112.8k |
+| gate_a | 0.5515 | 0.790 | 0.715 | 0.730 | 0.918 | 0.783 | 0.16/0.38 | 0.40/0.60 | 0.32/0.34 | 0.06/0.11 | 0.09/0.22 | 114.7k |
+| **gate_b** | **0.5424** | **0.795** | 0.725 | 0.735 | 0.922 | 0.789 | 2.32/2.52 | 3.21/3.31 | 0.13/0.14 | **0.29/0.37** | 1/k | 72.1k |
+
+Notes on the columns:
+- **Entropy maxima.** The maximum is ln 8 = 2.08 for gate_a and moe_d, and ln 32 = 3.47 for gate_b.
+- **ent (mean dist).** This is the entropy of the average routing distribution, a load-balance measure.
+- **MI(kind) norm.** It is divided by H(kind). The absolute MI(kind) is 0.39/0.44 for gate_b, against 0.26/0.35 for moe_d.
+- **gate.** For gate_b it is always 1/k by construction (see the review note below).
+
+Val NLL per eval (about every 10M tokens):
+
+| Run | Val NLL per eval |
+|---|---|
+| gate_a | 1.018, 0.798, 0.711, 0.658, 0.627, 0.604, 0.583, 0.569, 0.557, 0.552, 0.552 |
+| gate_b | 1.035, 0.785, 0.700, 0.651, 0.620, 0.595, 0.575, 0.560, 0.549, 0.542, 0.542 |
+| moe_d | 1.031, 0.796, 0.706, 0.652, 0.626, 0.604, 0.581, 0.567, 0.556, 0.550, 0.549 |
+
+Findings:
+- **gate_b (32 fine-grained experts, top-4, sigmoid_norm) is the first MoE change that moves NLL.**
+  - It is 0.007 better than the best §5 run. The run-to-run noise measured in §5 is about 0.0013.
+  - Accuracy improves in every class.
+  - It leads from about 20M tokens onward.
+  - It is well balanced: the mean-distribution entropy is 3.2–3.3 of 3.47. Only a few experts fall below 0.5% slot share at times.
+  - MI with decision class is the highest of any run, at 0.29/0.37 nats versus at most 0.18 before.
+- **gate_b costs 37% of training throughput: 72k vs 114k tok/s.**
+  - The cause is the grouped GEMM over 32 narrow experts and four times the slots.
+  - At equal wall time it would see about 63% of the tokens, so the quality win must be weighed against speed.
+  - The dispatch has not been optimised for this shape yet.
+- **gate_a (8 experts, top-1, plain sigmoid) collapsed.**
+  - Per-token entropy is 0.16/0.38 and mean-distribution entropy is 0.40/0.60.
+  - Four of eight experts in each block are nearly unused. The log warned 34 times.
+  - Bias balancing (u 0.02) could not hold the load, because sigmoid logits are unnormalised and can outrun the bias.
+  - NLL was unhurt (0.5515), which again suggests the shared expert carries most of the work at this size.
+  - Plain sigmoid top-1 is not recommended.
+- **Codex review of `wp/moegate`** requested changes:
+  - sigmoid underflow to NaN at extreme logits;
+  - resume with a different routing config;
+  - legacy width floor;
+  - slot-share vs token-share threshold units;
+  - one-hot memory;
+  - test gaps.
+
+  The fixes are in progress. The first two do not affect these runs: no NaNs or resumes occurred.
 
 ## Recommended settings so far
 
@@ -143,7 +190,7 @@ Results: TODO.
 | tokens per step | 32,768 | 65,536 (larger is likely better for long runs; not swept on base) |
 | aux weights | ×2 | ×2 |
 | warmup | 10% of steps | 10% of steps |
-| MoE | pending §6 | pending §6 |
+| MoE | gate_b if its speed cost is accepted, else moe_d (see §6) | same; not yet checked on base |
 | torch.compile | on (WSL) | on (WSL) |
 
 - No instability appeared on any axis, so the optional warmup / final-LR axis (plan step 4) was skipped.
@@ -166,3 +213,4 @@ Same code and settings in each comparison:
 GPU time used so far:
 - About 4.5 h on Windows: 11 proxy runs plus base_lr4.
 - About 3 h in WSL: 2 base runs plus 5 MoE runs.
+- About 1.3 h in WSL: gate_a and gate_b (gate_b took 42 min wall time).
