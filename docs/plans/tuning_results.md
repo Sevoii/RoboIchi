@@ -224,7 +224,7 @@ Findings:
 | tokens per step | 32,768 | 65,536 (larger is likely better for long runs; not swept on base) |
 | aux weights | ×2 | ×2 |
 | warmup | 10% of steps | 10% of steps |
-| MoE | gate_b if its speed cost is accepted, else moe_d (see §6) | same; not yet checked on base |
+| MoE | **gate_b** (decided 2026-12-07: main architecture going forward) | gate_b; not yet checked on base |
 | torch.compile | on (WSL) | on (WSL) |
 
 - No instability appeared on any axis, so the optional warmup / final-LR axis (plan step 4) was skipped.

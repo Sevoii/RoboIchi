@@ -193,8 +193,10 @@ def join(obj, tensors, depth=0):
 
 
 # ---- writing ----------------------------------------------------------------------------------------------------
-def _meta(kind, step, gen, cfg, attempts=0):
-    return {"format": kind, "version": FORMAT_VERSION, "step": str(step), "attempts": str(attempts), "gen": gen, "config_sha256": config_hash(cfg)}
+def _meta(kind, step, gen, cfg, attempts=0, extra=None):
+    m = {"format": kind, "version": FORMAT_VERSION, "step": str(step), "attempts": str(attempts), "gen": gen, "config_sha256": config_hash(cfg)}
+    m.update({str(k): str(v) for k, v in (extra or {}).items()})  # e.g. weights=ema (header metadata values are strings)
+    return m
 
 
 def _tmp_name(final):
@@ -253,17 +255,19 @@ def save_checkpoint(final, model_sd, state, step, cfg, attempts=0):
     return final
 
 
-def export_model(final, model_sd, step, cfg):
-    """Publish a new model-only export dir ``final`` (model.safetensors + config.json)."""
+def export_model(final, model_sd, step, cfg, extra=None):
+    """Publish a new model-only export dir ``final`` (model.safetensors + config.json).
+    ``extra`` (str -> str-able) goes into the safetensors header and, as ``"export"``, into config.json
+    (used to record weights=ema|raw)."""
     final = Path(final)
     if final.exists():
         raise FileExistsError(f"{final} already exists")
-    meta = _meta("roboichi-model", step, uuid.uuid4().hex, cfg)
+    meta = _meta("roboichi-model", step, uuid.uuid4().hex, cfg, extra=extra)
     tmp = _tmp_name(final)
     tmp.mkdir(parents=True)
     try:
         save_file(unshare(model_sd), tmp / MODEL_FILE, metadata=meta)
-        (tmp / "config.json").write_text(json.dumps(cfg, indent=1))
+        (tmp / "config.json").write_text(json.dumps({**cfg, "export": {str(k): str(v) for k, v in extra.items()}} if extra else cfg, indent=1))
         _publish(tmp, final)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -271,7 +275,7 @@ def export_model(final, model_sd, step, cfg):
     return final
 
 
-def publish_best(run_dir, model_sd, step, cfg):
+def publish_best(run_dir, model_sd, step, cfg, extra=None):
     """New ``best_<step>/`` generation, then atomically repoint ``best.json``. The previous generation is kept for one
     more swap (readers that already resolved it can still open it); older ones are pruned after publication."""
     run_dir = Path(run_dir)
@@ -279,8 +283,8 @@ def publish_best(run_dir, model_sd, step, cfg):
     prev = best_name(run_dir)
     if not export_complete(run_dir / name):
         shutil.rmtree(run_dir / name, ignore_errors=True)  # incomplete leftover
-        export_model(run_dir / name, model_sd, step, cfg)
-    _atomic_write_text(run_dir / BEST_POINTER, json.dumps({"dir": name, "step": step}))
+        export_model(run_dir / name, model_sd, step, cfg, extra=extra)
+    _atomic_write_text(run_dir / BEST_POINTER, json.dumps({"dir": name, "step": step, **({"export": extra} if extra else {})}))
     keep = {name, prev}
     for p in run_dir.iterdir():
         if p.is_dir() and BEST_RE.match(p.name) and p.name not in keep:
@@ -418,6 +422,16 @@ def load_model_weights(path):
         except FileNotFoundError:
             if q is p or attempt == 2:
                 raise
+
+
+def read_saved_config(path):
+    """The trainer config stored in a training checkpoint dir's ``train_state.json`` (``state["config"]``), read without
+    materialising any tensor (optimizer state stays on disk). The config holds no tensors."""
+    side = _read_sidecar(Path(path))
+    state = side["state"]
+    if not isinstance(state, dict) or "config" not in state:
+        raise ValueError(f"{path}: checkpoint state has no saved config")
+    return join(state["config"], {})
 
 
 def load_checkpoint(path):
