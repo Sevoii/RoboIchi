@@ -28,7 +28,7 @@ def test_grouped_dispatch_matches_loop(skew):
             route = m._route(ids.reshape(-1))
             r = m._grouped(flat, route) if grouped else m._looped(flat, route)
         r.float().square().sum().backward()
-        outs.append(r.float()), grads.append((xx.grad, m.experts[0].up.weight.grad.clone(), m.experts[3].down.weight.grad.clone()))
+        outs.append(r.float()), grads.append((xx.grad, m.experts_up.grad[0].clone(), m.experts_down.grad[3].clone()))
     assert torch.allclose(outs[0], outs[1], atol=2e-2, rtol=2e-2)
     for a, b in zip(*grads):
         assert torch.allclose(a, b, atol=5e-2, rtol=5e-2)

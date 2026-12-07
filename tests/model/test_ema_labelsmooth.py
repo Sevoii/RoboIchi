@@ -306,21 +306,25 @@ def test_ema_reset_on_revival_after_copy_phase(tmp_path, small_batches):
     for _ in range(3):
         t.train_step()
     before = {n: e.clone() for n, e in zip(t._ema_names, t.ema)}
+    raw_before = {k: v.clone() for k, v in t.model.state_dict().items()}
     done = _revive_all_but_busiest(t)
     assert done
     sd = t.ema_state_dict()
     raw = dict(t.model.state_dict())
+    revived = {}
     for j, e, src in done:
+        revived.setdefault(j, set()).add(e)
         pre = f"backbone.core.{j}.ffn."
-        for k in raw:
-            if k.startswith(pre + f"experts.{e}."):
-                assert torch.equal(sd[k], raw[k]), k  # revived expert: shadow = revived raw
-        assert torch.equal(sd[pre + "router.weight"][e], raw[pre + "router.weight"][e])
-    revived_rows = {(j, e) for j, e, _ in done}
-    for j in range(t.mcfg.n_core):  # a non-revived expert keeps its average
-        k = f"backbone.core.{j}.ffn.experts.0.up.weight"
-        if (j, 0) not in revived_rows and k in before:
-            assert torch.equal(t.ema[t._ema_names.index(k)], before[k])
+        for name in ("experts_up", "experts_down", "router.weight"):
+            assert torch.equal(sd[pre + name][e], raw[pre + name][e]), (j, e, name)  # revived slice: shadow = revived raw
+    for j in range(t.mcfg.n_core):  # every other expert slice / router row keeps its average (and its raw weight)
+        pre = f"backbone.core.{j}.ffn."
+        for name in ("experts_up", "experts_down", "router.weight"):
+            for e in range(t.mcfg.n_experts):
+                if e in revived.get(j, ()):
+                    continue
+                assert torch.equal(sd[pre + name][e], before[pre + name][e]), (j, e, name)
+                assert torch.equal(raw[pre + name][e], raw_before[pre + name][e]), (j, e, name)
 
 
 def test_ema_revival_on_eval_step_copy_phase_best_export(tmp_path, small_batches):

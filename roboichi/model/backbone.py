@@ -5,6 +5,8 @@ Sequences are right-padded and attention is causal, so real tokens never see pad
 ``is_causal=True`` and no mask (pad positions produce finite, ignored outputs).
 """
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -57,6 +59,43 @@ class SwiGLU(nn.Module):
         return self.down(F.silu(g) * u)
 
 
+class _TokGather(torch.autograd.Function):
+    """out = flat.to(bf16)[fidx]: gather token rows into dispatch slots. Every token owns exactly k slots, listed
+    token-major in ``bidx`` [T*k], so the backward is a gather + sum over those k slots (accumulated in fp32), with no
+    atomics (index_select's backward is an index_add_ with colliding indices)."""
+
+    @staticmethod
+    def forward(ctx, flat, fidx, bidx, k):
+        ctx.save_for_backward(bidx)
+        ctx.k, ctx.dt = k, flat.dtype
+        return flat.to(torch.bfloat16).index_select(0, fidx)
+
+    @staticmethod
+    def backward(ctx, g):
+        (bidx,) = ctx.saved_tensors
+        r = g.index_select(0, bidx)
+        return r.view(-1, ctx.k, r.shape[-1]).float().sum(1).to(ctx.dt), None, None, None
+
+
+class _RowGather(torch.autograd.Function):
+    """out = y[idx] with ``idx`` injective: the backward is the inverse gather ``g[inv]`` (rows of y that nobody read
+    get zero; ``mask`` marks the rows that were read, None when idx is a permutation)."""
+
+    @staticmethod
+    def forward(ctx, y, idx, inv, mask):
+        ctx.save_for_backward(inv, mask) if mask is not None else ctx.save_for_backward(inv)
+        ctx.masked = mask is not None
+        return y.index_select(0, idx)
+
+    @staticmethod
+    def backward(ctx, g):
+        inv = ctx.saved_tensors[0]
+        r = g.index_select(0, inv)
+        if ctx.masked:
+            r = r * ctx.saved_tensors[1][:, None].to(r.dtype)
+        return r, None, None, None
+
+
 class MoEFFN(nn.Module):
     """Always-on shared expert + top-k routed experts (dropless sort/gather dispatch).
 
@@ -71,7 +110,17 @@ class MoEFFN(nn.Module):
         self.n, self.k, self.gate_mode, self.route_scale = cfg.n_experts, cfg.moe_top_k, cfg.moe_gate, cfg.moe_route_scale
         self.router = nn.Linear(d, self.n, bias=False)
         self.shared = SwiGLU(d, h)
-        self.experts = nn.ModuleList(SwiGLU(d, cfg.routed_hidden) for _ in range(self.n))
+        rh = cfg.routed_hidden
+        # Routed experts are stored stacked ([E, ...], one expert per leading index) so the grouped / batched GEMMs read
+        # them directly; Muon orthogonalises each expert matrix separately. Init draws expert by expert in the order of
+        # the old per-expert nn.Linear modules (up then down), but the seeded init does not reproduce the old layout bit-for-bit (verified 2026-12-07); loading old weights is exact.
+        self.experts_up = nn.Parameter(torch.empty(self.n, 2 * rh, d))
+        self.experts_down = nn.Parameter(torch.empty(self.n, d, rh))
+        with torch.no_grad():
+            for e in range(self.n):
+                for w in (self.experts_up[e], self.experts_down[e]):
+                    w.uniform_(-1.0 / math.sqrt(w.shape[1]), 1.0 / math.sqrt(w.shape[1]))
+        self.rh, self.impl = rh, cfg.moe_impl
         self.balance = cfg.moe_balance
         # Non-learned selection bias (aux-loss-free balancing). Only a checkpointed buffer in "bias" mode so that
         # the default ("loss") state_dict is unchanged.
@@ -80,33 +129,40 @@ class MoEFFN(nn.Module):
         self._cache = None  # (ids tensor object, dispatch plan) for the reused loops of one backbone forward
 
     def _use_grouped(self, flat):
-        """Grouped GEMM needs CUDA, bf16 operands (the autocast case) and 16-byte aligned widths; everything else
-        (CPU, fp32, odd widths) uses the per-expert loop."""
+        """Grouped / batched GEMMs need CUDA, bf16 operands (the autocast case) and 16-byte aligned widths; everything
+        else (CPU, fp32, odd widths) uses the per-expert loop."""
         if not flat.is_cuda or not hasattr(torch, "_grouped_mm"):
             return False
         dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else flat.dtype
-        d, h = flat.shape[-1], self.experts[0].down.in_features
+        d, h = flat.shape[-1], self.rh
         return dt == torch.bfloat16 and d % 8 == 0 and h % 8 == 0
 
     def _route(self, ids):
         """Dispatch plan from the chosen expert ids (flat, T*k entries, token-major: row r belongs to token r // k),
-        without host syncs: stable sort order, inverse permutation, end offsets of each expert's segment (int32) and
-        per-expert row counts. Cached per ids tensor for the loops."""
+        without host syncs: stable sort order, inverse permutation, end offsets of each expert's segment (int32),
+        per-expert row counts, and a dict for lazily built per-impl extras. Cached per ids tensor for the loops."""
         order = torch.argsort(ids, stable=True)
         offs = torch.searchsorted(ids[order], torch.arange(self.n, device=ids.device), right=True)
         rows = offs - torch.cat([offs.new_zeros(1), offs[:-1]])
         inv = torch.empty_like(order)
         inv[order] = torch.arange(len(order), device=order.device)
-        return order, inv, offs.to(torch.int32), rows
+        return order, inv, offs.to(torch.int32), rows, {}
+
+    def expert(self, e, x):
+        """Routed expert ``e`` applied to x [n, d] (SwiGLU)."""
+        g, u = F.linear(x, self.experts_up[e]).chunk(2, dim=-1)
+        return F.linear(F.silu(g) * u, self.experts_down[e])
 
     def _looped(self, flat, route):
         """Reference path: sort, one matmul per non-empty expert (host sync for the segment sizes). Returns one output
         row per (token, slot) in token-major order [T*k, d]."""
-        order, inv, _, rows = route
+        order, inv, _, rows = route[:4]
         xs, parts, off = flat.index_select(0, order // self.k), [], 0
+        ups, downs = self.experts_up.unbind(0), self.experts_down.unbind(0)  # one unbind per dispatch, slice views reused
         for e, c in enumerate(rows.tolist()):
             if c:
-                parts.append(self.experts[e](xs[off:off + c]))
+                g, u = F.linear(xs[off:off + c], ups[e]).chunk(2, dim=-1)
+                parts.append(F.linear(F.silu(g) * u, downs[e]))
                 off += c
         return torch.cat(parts).index_select(0, inv)
 
@@ -114,13 +170,60 @@ class MoEFFN(nn.Module):
         """Same math as ``_looped`` with two grouped GEMMs over expert-sorted rows; segment offsets stay on the device
         (no host sync). Weights are cast to bf16 here exactly as autocast would cast them inside nn.Linear."""
         bf = torch.bfloat16
-        order, inv, offs, _ = route
-        up = torch.stack([e.up.weight for e in self.experts]).to(bf)      # [E, 2h, d]
-        down = torch.stack([e.down.weight for e in self.experts]).to(bf)  # [E, d, h]
-        xs = flat.index_select(0, order // self.k).to(bf)
+        order, inv, offs = route[:3]
+        up, down = self.experts_up.to(bf), self.experts_down.to(bf)  # [E, 2h, d], [E, d, h]
+        xs = _TokGather.apply(flat, order // self.k, inv, self.k)
         g, u = torch._grouped_mm(xs, up.transpose(1, 2), offs=offs).chunk(2, dim=-1)
         ys = torch._grouped_mm(F.silu(g) * u, down.transpose(1, 2), offs=offs)
-        return ys.index_select(0, inv)
+        return _RowGather.apply(ys, inv, order, None)
+
+    PAD_BUCKET = 256
+
+    def _pad_plan(self, route):
+        """Padded-slot layout for the bmm path: capacity C = largest segment rounded up to PAD_BUCKET (one host sync per
+        fresh routing; the plan is cached with the route for the later loops). Returns (C, gather [E*C] token index for
+        every slot (padding slots point at token 0 and are never read back), dest [T*k] slot of each token-major row)."""
+        order, inv, offs, rows, cache = route
+        if "pad" not in cache:
+            bucket = self.PAD_BUCKET
+            C = -(-int(rows.max()) // bucket) * bucket  # (a data-dependent int: needs capture_scalar_outputs under compile)
+            N = order.numel()
+            pos = torch.arange(N, device=order.device)
+            se = torch.searchsorted(offs.long(), pos, right=True)  # expert of each sorted position
+            dest_sorted = se * C + (pos - (offs.long() - rows)[se])
+            gather = torch.zeros(self.n * C, dtype=order.dtype, device=order.device)
+            gather[dest_sorted] = order // self.k
+            dest = dest_sorted[inv]
+            slot_row = torch.zeros(self.n * C, dtype=order.dtype, device=order.device)  # slot -> token-major row
+            slot_row[dest] = torch.arange(N, device=order.device)
+            used = torch.zeros(self.n * C, dtype=torch.bool, device=order.device)
+            used[dest] = True
+            cache["pad"] = (C, gather, dest, slot_row, used)
+        return cache["pad"]
+
+    def _padded(self, flat, route):
+        """Same math with two batched matmuls over a [E, C, d] padded buffer (padding rows are computed
+        and discarded; their gradients are zero)."""
+        bf = torch.bfloat16
+        C, gather, dest, slot_row, used = self._pad_plan(route)
+        up, down = self.experts_up.to(bf), self.experts_down.to(bf)
+        xs = _TokGather.apply(flat, gather, dest, self.k).view(self.n, C, -1)
+        g, u = torch.bmm(xs, up.transpose(1, 2)).chunk(2, dim=-1)
+        ys = torch.bmm(F.silu(g) * u, down.transpose(1, 2))
+        return _RowGather.apply(ys.view(self.n * C, -1), dest, slot_row, used)
+
+    def _compute(self, flat, route):
+        if not self._use_grouped(flat) or self.impl == "looped":
+            return self._looped(flat, route)
+        return self._padded(flat, route) if self.impl == "padded" else self._grouped(flat, route)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        """Old checkpoints stored experts as a ModuleList (experts.{i}.up.weight / .down.weight): stack them."""
+        k0 = f"{prefix}experts.0.up.weight"
+        if k0 in state_dict:
+            for name, new in (("up", "experts_up"), ("down", "experts_down")):
+                state_dict[prefix + new] = torch.stack([state_dict.pop(f"{prefix}experts.{e}.{name}.weight") for e in range(self.n)])
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @torch.no_grad()
     def update_bias(self, load, u):
@@ -132,8 +235,9 @@ class MoEFFN(nn.Module):
     @torch.no_grad()
     def revive(self, e, src, noise):
         """Copy expert ``src`` (and its router row) into ``e`` plus gaussian noise of ``noise`` x weight std."""
-        for pe, ps in zip(self.experts[e].parameters(), self.experts[src].parameters()):
-            pe.copy_(ps + noise * ps.std() * torch.randn_like(ps))
+        for p in (self.experts_up, self.experts_down):
+            ps = p[src]
+            p[e].copy_(ps + noise * ps.std() * torch.randn_like(ps))
         r = self.router.weight
         r[e].copy_(r[src] + noise * r[src].std() * torch.randn_like(r[src]))
 
@@ -180,7 +284,7 @@ class MoEFFN(nn.Module):
             gate = logs.gather(1, ids).softmax(-1)
         else:
             gate = score.gather(1, ids)  # [T, k]
-        routed = self._grouped(flat, route) if self._use_grouped(flat) else self._looped(flat, route)
+        routed = self._compute(flat, route)
         routed = (gate.to(routed.dtype)[..., None] * routed.view(-1, k, d)).sum(1)
         if self.route_scale != 1.0:
             routed = routed * self.route_scale

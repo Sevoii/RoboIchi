@@ -31,6 +31,11 @@ Saved: model, EMA shadow parameters (`ema`, only when `train.ema_decay > 0`), `b
 - CUDA RNG and an enabled fp16 scaler are saved but not exercised by CPU tests.
 - Codec limits are enforced on save as well as load (nesting depth, array bytes, sidecar size). ndarrays are stored little-endian and restored in native byte order (dtype/values preserved, byte order normalised). NumPy scalar payloads must match their dtype.
 
+## Legacy per-expert layout (stacked experts)
+Routed experts are now the stacked parameters `ffn.experts_up [E,2h,d]` / `ffn.experts_down [E,d,h]` (formerly `ffn.experts.{i}.up.weight` / `.down.weight`). Contract: **weights only**.
+- Old-layout *model weights* (an export, `best_*`, or the `model.safetensors` of an old training checkpoint) load through `MoEFFN._load_from_state_dict`, which stacks the keys: inference, arena and warm starts (`load_model_weights` then `model.load_state_dict`) work unchanged and exactly.
+- Resuming an old-layout *training* checkpoint (`Trainer.load` / `--resume`) is not supported: its Muon buffers and EMA shadow have the old per-expert shapes. `Trainer.load` detects the old keys right after reading the checkpoint, before any trainer-state mutation, and raises a `ValueError` telling you to warm-start a new run from the weights instead.
+
 ## Legacy and tools
 - `python scripts/convert_ckpt.py old.pt out_dir [--export-only]`: the only unpickling code (trusted local files). `out_dir` must not exist; to resume use `<run_dir>/ckpt_<step:08d>`.
 - Bench cache (`scripts/bench_speed.py`): `runs/bench_cache/*.safetensors`, `<batch>/<key>` flattened, written tmp then `os.replace`, rebuilt if unreadable.

@@ -34,7 +34,7 @@ def _ref(m, x, ids=None):
             g = g / g.sum()
         o = m.shared(flat[t:t + 1])[0]
         for gi, e in zip(g, chosen):
-            o = o + m.route_scale * gi * m.experts[e](flat[t:t + 1])[0]
+            o = o + m.route_scale * gi * m.expert(e, flat[t:t + 1])[0]
         outs.append(o)
     return torch.stack(outs).view_as(x)
 
@@ -93,14 +93,15 @@ def test_topk_matches_bruteforce(gate):
 
 def test_expert_div_widths():
     m = _ffn(moe_expert_div=4)
-    assert m.experts[0].down.in_features * 4 == m.shared.down.in_features
+    assert m.experts_down.shape[-1] * 4 == m.shared.down.in_features
     out, _, _ = m(torch.randn(1, 4, D))
     assert torch.isfinite(out).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
+@pytest.mark.parametrize("impl", ["grouped", "padded"])
 @pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 4)])
-def test_grouped_matches_looped_gpu(gate, k):
+def test_grouped_matches_looped_gpu(gate, k, impl):
     m = _ffn(moe_gate=gate, moe_top_k=k).cuda()
     x = torch.randn(2, 64, D, device="cuda")
     flat = x.reshape(-1, D)
@@ -108,7 +109,7 @@ def test_grouped_matches_looped_gpu(gate, k):
         assert m._use_grouped(flat)
         _, ids, _ = m(x)
         route = m._route(ids.reshape(-1))
-        a, b = m._grouped(flat, route), m._looped(flat, route)
+        a, b = getattr(m, f"_{impl}")(flat, route), m._looped(flat, route)
     torch.testing.assert_close(a.float(), b.float(), atol=3e-2, rtol=3e-2)
 
 
@@ -410,7 +411,7 @@ def test_forced_underflow_healthy_unselected_matches_stable_reference():
     g = torch.softmax(torch.nn.functional.logsigmoid(lg), 0)  # [1 / (1 + e^-1), e^-1 / (1 + e^-1)]
     assert float(g.sum()) == pytest.approx(1.0)
     flat = x.reshape(-1, D)
-    ref = m.shared(flat) + sum(float(g[i]) * m.experts[e](flat) for i, e in enumerate([1, 2]))
+    ref = m.shared(flat) + sum(float(g[i]) * m.expert(e, flat) for i, e in enumerate([1, 2]))
     torch.testing.assert_close(out.reshape(-1, D), ref, atol=1e-5, rtol=1e-5)
     assert float(st[7]) / 16 == pytest.approx(0.5) and float(st[8]) / 16 == pytest.approx(float(g.max()), rel=1e-5)
     # fresh routing with every logit saturated (healthy expert absent) stays finite as well
@@ -444,8 +445,9 @@ def _bf16_close(a, b):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
+@pytest.mark.parametrize("impl", ["grouped", "padded"])
 @pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 4)])
-def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
+def test_grouped_full_forward_backward_matches_looped_gpu(gate, k, impl):
     """Fresh routing and forced routing (leaving most experts with empty segments): output and every parameter
     gradient, elementwise, grouped vs looped."""
     m = _ffn(moe_gate=gate, moe_top_k=k, n_experts=8).cuda()
@@ -458,8 +460,10 @@ def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
         m.zero_grad()
         m._cache = None
         m._use_grouped = lambda flat: grouped
+        m.impl = impl
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out, out_ids, _ = m(x, ids)
+            out = m(out, out_ids if ids is None else ids)[0]  # second loop reuses the cached plan
         (out.float() * w).sum().backward()
         return out.float(), out_ids, {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p))
                                       for n, p in m.named_parameters()}
@@ -512,3 +516,116 @@ def test_compiled_grouped_backbone_gpu(forced):
     _bf16_close(hc, ho)
     for n in go:
         _bf16_close(gc[n], go[n])
+
+
+def test_old_modulelist_checkpoint_loads_identically():
+    """A state_dict in the old layout (experts.{i}.up.weight / .down.weight) loads into the stacked parameters."""
+    m = _ffn(n_experts=4, moe_top_k=2, moe_gate="sigmoid_norm")
+    old = {k: v.clone() for k, v in m.state_dict().items() if not k.startswith("experts_")}
+    for e in range(4):
+        old[f"experts.{e}.up.weight"] = m.experts_up[e].detach().clone()
+        old[f"experts.{e}.down.weight"] = m.experts_down[e].detach().clone()
+    m2 = _ffn(n_experts=4, moe_top_k=2, moe_gate="sigmoid_norm")
+    with torch.no_grad():
+        for p_ in m2.parameters():
+            p_.add_(1.0)
+    assert not torch.equal(m2.experts_up, m.experts_up)
+    res = m2.load_state_dict(old)
+    assert not res.missing_keys and not res.unexpected_keys
+    x = torch.randn(2, 8, D)
+    torch.testing.assert_close(m2(x)[0], m(x)[0], atol=0, rtol=0)
+
+
+def test_old_checkpoint_loads_into_full_model():
+    from roboichi.model.model import MahjongModel as RoboIchi
+    cfg = preset("tiny", n_experts=4)
+    a, b = RoboIchi(cfg), RoboIchi(cfg)
+    sd = {}
+    for k, v in a.state_dict().items():
+        for name in ("up", "down"):
+            if k.endswith(f".ffn.experts_{name}"):
+                for e in range(4):
+                    sd[f"{k[:-len(f'experts_{name}')]}experts.{e}.{name}.weight"] = v[e].clone()
+                break
+        else:
+            sd[k] = v
+    assert any(".experts.0.up.weight" in k for k in sd)
+    b.load_state_dict(sd)
+    for (n1, p1), (n2, p2) in zip(a.named_parameters(), b.named_parameters()):
+        assert n1 == n2 and torch.equal(p1, p2)
+
+
+# ---- direct backward checks of the atomics-free gathers (CPU) ----------------------------------------------------
+def _gather_ref(flat, fidx):
+    return flat.to(torch.bfloat16).index_select(0, fidx)
+
+
+def test_tokgather_backward_matches_index_select_topk_and_repeats():
+    from roboichi.model.backbone import _TokGather
+    torch.manual_seed(0)
+    T, k, d = 6, 3, 8
+    ids = torch.stack([torch.randperm(5)[:k] for _ in range(T)]).reshape(-1)  # token-major, 5 experts
+    ids[:3] = torch.tensor([1, 1, 1])  # not a valid top-k, but repeats everything onto one expert
+    order = torch.argsort(ids, stable=True)
+    inv = torch.empty_like(order)
+    inv[order] = torch.arange(order.numel())
+    fidx = order // k  # token of each sorted slot; each token appears k times
+    w = torch.randn(T * k, d)
+    a = torch.randn(T, d, requires_grad=True)
+    b = a.detach().clone().requires_grad_()
+    (_TokGather.apply(a, fidx, inv, k).float() * w).sum().backward()
+    (_gather_ref(b, fidx).float() * w).sum().backward()
+    torch.testing.assert_close(a.grad, b.grad, atol=1e-2, rtol=1e-2)  # k slots summed per token; bf16 rounding only
+    a64 = torch.randn(T, d, dtype=torch.bfloat16, requires_grad=True)  # input dtype is returned
+    _TokGather.apply(a64, fidx, inv, k).float().sum().backward()
+    assert a64.grad.dtype == torch.bfloat16
+    assert torch.equal(a64.grad.float(), torch.full_like(a64.grad.float(), float(k)))
+
+
+def test_rowgather_backward_matches_index_select_unused_slots_and_empty_segment():
+    from roboichi.model.backbone import _RowGather
+    torch.manual_seed(1)
+    n_slots, N, d = 12, 5, 4  # 7 padded slots never read (including a whole empty "expert" segment of 4)
+    dest = torch.tensor([0, 1, 2, 8, 9])  # slots 3-7 (an empty expert's capacity) and 10-11 unused
+    slot_row = torch.zeros(n_slots, dtype=torch.long)
+    slot_row[dest] = torch.arange(N)
+    used = torch.zeros(n_slots, dtype=torch.bool)
+    used[dest] = True
+    w = torch.randn(N, d)
+    y1 = torch.randn(n_slots, d, requires_grad=True)
+    y2 = y1.detach().clone().requires_grad_()
+    out = _RowGather.apply(y1, dest, slot_row, used)
+    (out * w).sum().backward()
+    (y2.index_select(0, dest) * w).sum().backward()
+    assert torch.equal(out, y2.index_select(0, dest))
+    assert torch.equal(y1.grad, y2.grad)
+    assert (y1.grad[~used] == 0).all()
+    # permutation case (mask None): grouped path
+    perm = torch.randperm(N)
+    inv = torch.empty_like(perm)
+    inv[perm] = torch.arange(N)
+    y3 = torch.randn(N, d, requires_grad=True)
+    y4 = y3.detach().clone().requires_grad_()
+    (_RowGather.apply(y3, perm, inv, None) * w).sum().backward()
+    (y4.index_select(0, perm) * w).sum().backward()
+    assert torch.equal(y3.grad, y4.grad)
+
+
+def test_gather_composition_token_gradient_with_empty_expert_segment():
+    """Both gathers chained (the grouped dispatch shape): token input gradient equals the ordinary index_select chain,
+    with an expert that receives no rows."""
+    from roboichi.model.backbone import _RowGather, _TokGather
+    torch.manual_seed(2)
+    T, k, d = 7, 2, 6
+    ids = torch.randint(0, 3, (T * k,))  # experts 3.. empty
+    order = torch.argsort(ids, stable=True)
+    inv = torch.empty_like(order)
+    inv[order] = torch.arange(order.numel())
+    w = torch.randn(T * k, d)
+    x1 = torch.randn(T, d, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_()
+    xs = _TokGather.apply(x1, order // k, inv, k)
+    _RowGather.apply(xs.float() * 2, inv, order, None)  # warm: forward works on any dtype
+    (_RowGather.apply(xs.float() * 2, inv, order, None) * w).sum().backward()
+    (x2.to(torch.bfloat16).index_select(0, order // k).float().mul(2).index_select(0, inv) * w).sum().backward()
+    torch.testing.assert_close(x1.grad, x2.grad, atol=1e-2, rtol=1e-2)

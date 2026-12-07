@@ -215,8 +215,8 @@ def build_optimizers(model, o, moe=None):
             router.append(p)
             continue
         in_block = name.startswith(("backbone.prelude", "backbone.core", "backbone.coda"))
-        if in_block and p.ndim == 2:
-            muon.append(p)            # attention / FFN / expert / router matrices
+        if in_block and p.ndim in (2, 3):
+            muon.append(p)            # attention / FFN / router matrices; stacked [E, m, n] expert params (one matrix per expert)
         elif p.ndim >= 2 and not name.startswith(("embed.cat", "embed.tile")):
             adam_decay.append(p)      # heads, embedding-side MLPs
         else:
@@ -235,6 +235,8 @@ def build_optimizers(model, o, moe=None):
         impl = o.get("muon_impl", "batched")
         if impl not in ("batched", "torch"):
             raise ValueError(f"optim.muon_impl must be 'batched' or 'torch', got {impl!r}")
+        if impl == "torch" and any(p.ndim == 3 for g_ in muon for p in (g_["params"] if isinstance(g_, dict) else [g_])):
+            raise ValueError("optim.muon_impl='torch' cannot take the stacked 3-D expert parameters; use 'batched'")
         muon_cls = BatchedMuon if impl == "batched" else torch.optim.Muon
         extra = {"workspace_mib": o.get("muon_workspace_mib", 16)} if impl == "batched" else {}
         opts["muon"] = muon_cls(muon, **extra, lr=o["lr_muon"], weight_decay=o["wd_muon"],
@@ -522,10 +524,12 @@ class Trainer:
             mcpu.append(torch.tensor(flat[off:off + n_]).reshape(sh_))
             off += n_
         valid_n, assign, psum, ent_sum, rows = mcpu
-        for f, row in zip(cores, rows):  # an expert that got no rows all window must not be touched by the optimizers
-            for e in torch.nonzero(row == 0).flatten().tolist():  # (the loop path leaves such grads None; grouped GEMM gives zeros)
-                for p in f.experts[e].parameters():
-                    p.grad = None
+        frozen = []  # an expert that got no rows all window must not be touched by the optimizers: snapshot its slice
+        for f, row in zip(cores, rows):  # (stacked expert params carry it as an all-zero gradient slice)
+            for e in torch.nonzero(row == 0).flatten().tolist():
+                for p in (f.experts_up, f.experts_down):
+                    sts = [st for opt in self.opts.values() if (st := opt.state.get(p)) is not None and "momentum_buffer" in st]
+                    frozen.append((p, e, p[e].detach().clone(), [(st, st["momentum_buffer"][e].clone()) for st in sts]))
         sm = moe_summary(valid_n, assign, psum, ent_sum)
         scale_before = self.scaler.get_scale() if self.scaler.is_enabled() else None
         ok = math.isfinite(gn)
@@ -533,6 +537,14 @@ class Trainer:
             for opt in self.opts.values():
                 self.scaler.step(opt)
         self.scaler.update()
+        with torch.no_grad():
+            for p, e, w0, sts in frozen:
+                p[e].copy_(w0)
+                for st, m0 in sts:
+                    st["momentum_buffer"][e].copy_(m0)
+                for opt in self.opts.values():  # a buffer first created by this very step starts at zero
+                    if not sts and (st := opt.state.get(p)) is not None and "momentum_buffer" in st:
+                        st["momentum_buffer"][e].zero_()
         if scale_before is not None and self.scaler.get_scale() < scale_before:
             ok = False  # fp16 overflow: GradScaler skipped the update
         self.attempts += 1
@@ -573,8 +585,10 @@ class Trainer:
                 blk.ffn.revive(e, src, mo["revive_noise"])
                 self._ema_reset_revived(blk.ffn, e)
                 for opt in self.opts.values():  # stale optimizer state belongs to the old weights
-                    for p in blk.ffn.experts[e].parameters():
-                        opt.state.pop(p, None)
+                    for p in (blk.ffn.experts_up, blk.ffn.experts_down):  # stacked: reset only expert e's slice
+                        for v in opt.state.get(p, {}).values():
+                            if torch.is_tensor(v) and v.shape == p.shape:
+                                v[e].zero_()
                     for v in opt.state.get(blk.ffn.router.weight, {}).values():  # only the revived router row
                         if torch.is_tensor(v) and v.shape == blk.ffn.router.weight.shape:
                             v[e].zero_()
@@ -588,8 +602,8 @@ class Trainer:
         if self.ema is None:
             return
         idx = {id(p): i for i, p in enumerate(self._ema_params)}
-        for p in ffn.experts[e].parameters():
-            self.ema[idx[id(p)]].copy_(p.detach())
+        for p in (ffn.experts_up, ffn.experts_down):  # stacked: only expert e's slice
+            self.ema[idx[id(p)]][e].copy_(p.detach()[e])
         r = ffn.router.weight
         self.ema[idx[id(r)]][e].copy_(r.detach()[e])
 
@@ -783,6 +797,11 @@ class Trainer:
 
     def load(self, path, allow_config_change=False):
         msd, s = ckptio.load_checkpoint(path)
+        if any(".experts." in k and k.endswith(".up.weight") for k in msd):  # before any trainer-state mutation
+            raise ValueError("cannot resume: this training checkpoint uses the legacy per-expert layout (experts.N.up/down.weight); "
+                             "its optimizer and EMA state do not map onto the stacked expert parameters. Resume is not supported "
+                             "for it: warm-start a new run from its model weights instead (weights-only load via "
+                             "roboichi.train.ckpt.load_model_weights; see docs/checkpoints.md)")
         self.check_stream_config(s["config"], s.get("index"))
         self.check_routing_config(s["config"])
         self.check_exact_config(s["config"], allow_config_change)
