@@ -12,17 +12,43 @@ from pathlib import Path
 
 import torch
 
+from safetensors.torch import load_file, save_file
 from roboichi.train.pretrain import Trainer, load_config
 
 REPO = Path(__file__).resolve().parents[1]
 CACHE = REPO / "runs/bench_cache"
 
 
+def flatten(batches):
+    out = {}
+    for i, b in enumerate(batches):
+        stack = [(f"{i}", b)]
+        while stack:
+            pre, d = stack.pop()
+            for k, v in d.items():
+                if isinstance(v, dict):
+                    stack.append((f"{pre}/{k}", v))
+                else:
+                    out[f"{pre}/{k}"] = v.contiguous()
+    return out
+
+
+def unflatten(flat):
+    batches = {}
+    for key, v in flat.items():
+        i, *path = key.split("/")
+        d = batches.setdefault(int(i), {})
+        for k in path[:-1]:
+            d = d.setdefault(k, {})
+        d[path[-1]] = v
+    return [batches[i] for i in sorted(batches)]
+
+
 def get_batches(tpb, n, cfg):
     CACHE.mkdir(parents=True, exist_ok=True)
-    p = CACHE / f"b_{tpb}_{n}.pt"
+    p = CACHE / f"b_{tpb}_{n}.safetensors"
     if p.exists():
-        return torch.load(p, weights_only=False)
+        return unflatten(load_file(p))
     from roboichi.data.pretrain import PretrainDataset, make_loader
     d = cfg["data"]
     ds = PretrainDataset(REPO / "data/index/games.npz", "train", seat="random",
@@ -30,7 +56,7 @@ def get_batches(tpb, n, cfg):
     ld = make_loader(ds, tpb, 6, 64, 128, pin_memory=False)
     ld.generator = torch.Generator().manual_seed(0)
     bs = list(islice(iter(ld), n))
-    torch.save(bs, p)
+    save_file(flatten(bs), p)
     return bs
 
 

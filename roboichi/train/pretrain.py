@@ -4,7 +4,7 @@
     python -m roboichi.train.pretrain --config configs/proxy.toml [--set train.max_steps=100] [--resume]
 
 Config = TOML file merged over DEFAULTS, then ``--set a.b=value`` overrides (values parsed as JSON, else string).
-Run directory ``<runs_dir>/<name>/``: config.json, metrics.jsonl, ckpt_<step>.pt, best.pt.
+Run directory ``<runs_dir>/<name>/``: config.json, metrics.jsonl, ckpt_<step>/ (safetensors checkpoint dirs, see roboichi/train/ckpt.py), best/ (model-only export).
 """
 
 import argparse
@@ -14,6 +14,7 @@ import math
 import os
 import random
 import re
+import shutil
 import time
 import tomllib
 import warnings
@@ -25,6 +26,7 @@ import numpy as np
 import torch
 
 from roboichi.data.index import DATA_ROOT
+from roboichi.train import ckpt as ckptio
 from roboichi.data.pretrain import PretrainDataset, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
@@ -260,12 +262,6 @@ def set_rng_state(s):
         torch.cuda.set_rng_state_all(s["cuda"])
     np.random.set_state(s["numpy"])
     random.setstate(s["python"])
-
-
-def atomic_save(obj, path):
-    tmp = Path(str(path) + ".tmp")
-    torch.save(obj, tmp)
-    os.replace(tmp, path)
 
 
 class Trainer:
@@ -559,7 +555,8 @@ class Trainer:
 
     # ---- checkpointing --------------------------------------------------------------------------------------
     def state(self):
-        return {"model": self.model.state_dict(), "opts": {k: v.state_dict() for k, v in self.opts.items()},
+        """Everything except the model weights (those go to model.safetensors)."""
+        return {"opt": {k: v.state_dict() for k, v in self.opts.items()},
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
                 "best_val": self.best_val, "rng": rng_state(), "config": self.cfg,
@@ -569,17 +566,21 @@ class Trainer:
                                else None)}
 
     def save(self, best=False):
-        path = self.run_dir / f"ckpt_{self.step:08d}.pt"
-        atomic_save(self.state(), path)
+        path = self.run_dir / f"ckpt_{self.step:08d}"
+        sd = self.model.state_dict()
+        ckptio.save_checkpoint(path, sd, self.state(), self.step, self.cfg)
         if best:
-            atomic_save(self.state(), self.run_dir / "best.pt")
-        ckpts = sorted(self.run_dir.glob("ckpt_*.pt"))
-        for old in ckpts[:-self.cfg["train"]["keep_last"]]:
-            old.unlink()
+            ckptio.export_model(self.run_dir / "best", sd, self.step, self.cfg)
+        for old in self.checkpoints()[:-self.cfg["train"]["keep_last"]]:
+            shutil.rmtree(old, ignore_errors=True)
         return path
 
+    def checkpoints(self):
+        return sorted(p for p in self.run_dir.glob("ckpt_[0-9]*")
+                      if p.is_dir() and p.suffix not in (".tmp", ".old") and (p / ckptio.JSON_FILE).exists())
+
     def latest(self):
-        ckpts = sorted(self.run_dir.glob("ckpt_*.pt"))
+        ckpts = self.checkpoints()
         return ckpts[-1] if ckpts else None
 
     STREAM_KEYS = {"data": ("tokens_per_batch", "num_workers", "seat", "max_len", "history_dropout", "suit_perm",
@@ -611,12 +612,12 @@ class Trainer:
             raise ValueError("cannot resume: routing config changed: " + "; ".join(bad))
 
     def load(self, path):
-        s = torch.load(path, map_location="cpu", weights_only=False)
+        msd, s = ckptio.load_checkpoint(path)
         self.check_stream_config(s["config"], s.get("index"))
         self.check_routing_config(s["config"])
-        self.model.load_state_dict(s["model"])
+        self.model.load_state_dict(msd)
         for k, v in self.opts.items():
-            v.load_state_dict(s["opts"][k])
+            v.load_state_dict(s["opt"][k])
         for k, v in self.scheds.items():
             v.load_state_dict(s["scheds"][k])
         self.scaler.load_state_dict(s["scaler"])
