@@ -113,7 +113,7 @@ class MoEFFN(nn.Module):
         rh = cfg.routed_hidden
         # Routed experts are stored stacked ([E, ...], one expert per leading index) so the grouped / batched GEMMs read
         # them directly; Muon orthogonalises each expert matrix separately. Init draws expert by expert in the order of
-        # the old per-expert nn.Linear modules (up then down), so seeded models are bit-identical to the old layout.
+        # the old per-expert nn.Linear modules (up then down), but the seeded init does not reproduce the old layout bit-for-bit (verified 2026-12-07); loading old weights is exact.
         self.experts_up = nn.Parameter(torch.empty(self.n, 2 * rh, d))
         self.experts_down = nn.Parameter(torch.empty(self.n, d, rh))
         with torch.no_grad():

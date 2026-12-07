@@ -103,7 +103,8 @@ def test_resume_exact_with_skips_revival_and_attempts(tmp_path, small_batches, m
 def test_resume_requires_matching_schedule(tmp_path, small_batches):
     cfg = _cfg()
     ck = _mk(cfg, "a", tmp_path, small_batches).save()
-    for extra in ("train.max_steps=60", "optim.warmup_steps=5", "optim.schedule=\"wsd\"", "optim.muon_impl=\"torch\""):
+    # (optim.muon_impl="torch" can no longer be built for MoE models: stacked 3-D experts need BatchedMuon)
+    for extra in ("train.max_steps=60", "optim.warmup_steps=5", "optim.schedule=\"wsd\""):
         with pytest.raises(ValueError, match="cannot resume exactly"):
             _mk(_cfg(extra), "b", tmp_path, small_batches).load(ck)
         _mk(_cfg(extra), "c", tmp_path, small_batches).load(ck, allow_config_change=True)
@@ -189,7 +190,8 @@ def test_legacy_checkpoint_without_muon_impl_means_torch(tmp_path, small_batches
     f.write_text(json.dumps(s))
     with pytest.raises(ValueError, match="muon_impl"):  # current default is batched
         _mk(_cfg(), "b", tmp_path, small_batches).load(old)
-    _mk(_cfg("optim.muon_impl=\"torch\""), "c", tmp_path, small_batches).load(old)
+    with pytest.raises(ValueError, match="stacked 3-D"):  # the serial torch Muon cannot take stacked experts
+        _mk(_cfg("optim.muon_impl=\"torch\""), "c", tmp_path, small_batches)
 
 
 def test_missing_or_incomplete_best_export_rebuilt_on_resume(tmp_path, small_batches):
