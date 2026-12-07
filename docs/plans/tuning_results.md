@@ -374,3 +374,48 @@ Effective experts = exp(entropy of the train slot shares).
   - which load the update sees (per-core shares with `n_loops=3`, gradient accumulation);
   - a balance definition that differs between logging and update.
 - **Impact:** NLL still improves well, but part of the routed capacity is unused. This should be fixed before the long run.
+
+### 10.1 Diagnosis: the balancing bias drowns out saturated sigmoid scores (2026-12-07)
+
+**Cause.** In "bias" mode, selection is `sigmoid(logit) + route_bias`, so the bias is added in probability space. On the base model, most router logits are strongly negative:
+
+| core block | logit mean ± std | scores < 0.001 | median gap, 4th vs 5th score of a token |
+|---|---|---|---|
+| 0 | −8.4 ± 4.2 | 75% | 0.0010 |
+| 1 | −5.7 ± 2.6 | 25% | 0.0086 |
+
+Measured on `ckpt_00006500`, one val batch.
+
+How this produces the imbalance:
+- **The bias decides the last slots.** Each token has a few experts with real scores. Its remaining top-4 slots are filled from experts whose scores are all about 0, so there only the bias decides.
+- **The bias step is too large.** Each step moves the bias by u = 0.02, which is 20× the typical score gap in block 0.
+- **Herding.** The expert with the highest bias takes the filler slot of almost every token, which is a 0.25 slot share. Its bias then drops and the next expert takes over.
+- **The logs match.** The hot expert changes every few steps, and all biases drift up together (most experts are below target on any given step).
+- **Averaged over many steps, load looks balanced.** Per step it is not, and filler slots get gates of about 0, so those experts receive almost no gradient.
+- **Proxy was mostly spared.** Its logits are less saturated, so the effect is milder there: block 1 still had two hot experts.
+
+**Offline check.** The router logits of one val batch were frozen, and the sign-rule update was simulated for 3000 steps, each step on 8192 random tokens from half the batch. The final bias was then tested on the other half.
+
+| block | selection | u | per-step max share | per-step effective experts | held-out effective experts |
+|---|---|---|---|---|---|
+| 0 | score + bias (current) | 0.02 | 0.201 | 12.7 | 18.1 |
+| 0 | score + bias | 0.001 | 0.153 | 19.6 | 20.5 |
+| 0 | **logit + bias** | 0.02 | **0.041** | **31.8** | **30.1** |
+| 0 | logit + bias | 0.1 | 0.061 | 30.0 | 29.4 |
+| 1 | score + bias (current) | 0.02 | 0.164 | 20.9 | 24.5 |
+| 1 | score + bias | 0.001 | 0.081 | 28.2 | 28.9 |
+| 1 | **logit + bias** | 0.02 | **0.038** | **31.9** | **30.5** |
+| 1 | logit + bias | 0.1 | 0.059 | 30.4 | 30.3 |
+
+What the check shows:
+- The current rule reproduces the training logs: per-step max share 0.20, about 13 effective experts in block 0.
+- A smaller u in score space does not fix it, because the saturated scores still tie.
+- Adding the bias to the logits balances every step at the same u. Sigmoid is monotone, so logit + bias ranks the same way as multiplying the sigmoid odds. The gates stay unbiased.
+- Caveat: the router is frozen in this check. In training it adapts, so a real run must confirm the result.
+
+**Proposed fix.**
+- A `moe.bias_space = "score" | "logit"` option.
+  - "score" keeps today's behaviour for old checkpoints.
+  - The gate_b configs switch to "logit".
+  - Resuming with a different value is a config change.
+- Validate with one proxy run (against gate_b's 0.5424) and one base check of 650 steps (against base gate_b's 0.6221), watching per-step effective experts.
