@@ -327,3 +327,50 @@ Findings:
   - So at base size gate_b costs about the same as the old MoE.
 - **End-to-end smoke test after all merges** (master 3c05724, `configs/proxy.toml`, 60 steps, WSL): 118–134k tok/s on proxy. The original gate_b run did 72k.
 - **Tests:** in WSL with the GPU, 293 passed and 5 skipped across `tests/model`, `tests/data`, `tests/train` and `tests/arena`.
+
+## 10. First partial pretraining run: `base_gb_5h` (2026-12-07)
+
+Setup: `configs/base.toml` (gate_b; LR 2e-3; 65,536 tokens/step; EMA 0.999 from step 0; aux ×2), 6,500 steps (426M tokens, cosine to the end), full resources (`low_priority=false`, 8 threads), WSL, code 3c05724. Wall time 4 h 38 min (05:05–09:42), including compile and 13 evals. Median 29.9k tok/s, peak memory 7.3 GB.
+
+| step | tokens | val NLL (raw) | acc_w | val NLL (EMA) | acc_w (EMA) |
+|---|---|---|---|---|---|
+| 1000 | 66M | 0.6204 | 0.769 | 0.9100 | 0.694 |
+| 2000 | 131M | 0.5581 | 0.789 | 0.5761 | 0.790 |
+| 3000 | 197M | 0.5305 | 0.799 | 0.5169 | 0.805 |
+| 4000 | 262M | 0.5097 | 0.805 | 0.4976 | 0.810 |
+| 5000 | 328M | 0.4968 | 0.809 | 0.4888 | 0.812 |
+| 6000 | 393M | 0.4840 | 0.813 | 0.4825 | 0.813 |
+| 6500 | 426M | **0.4822** | 0.813 | **0.4803** | **0.814** |
+
+At step 6500, raw weights: riichi 0.783, push/fold 0.757, call 0.935. EMA weights: riichi 0.777, push/fold 0.758, call 0.935.
+
+- **Best export:** `best_00006500` holds the EMA weights. In WSL it is at `~/RoboIchi/runs/base_gb_5h/`, and it is the first checkpoint ready for the head-to-head against Mortal.
+- **Still improving at the end:** NLL kept falling through the cosine decay.
+- **EMA:**
+  - With decay 0.999 started at step 0, the EMA model lags badly early on: 0.91 vs 0.62 at step 1000.
+  - It overtakes the raw weights from step 2500 and ends 0.002 better.
+  - For runs this short, `ema_start_step` of about 1000 would make the early evals useful.
+
+**Open issue: expert balance at base size.** Bias balancing does not keep the routed experts even here:
+
+| run | block 0 effective experts (of 32) | block 1 effective experts (of 32) |
+|---|---|---|
+| proxy gate_b at the end | 29.8 | 19.9 |
+| this run at step 1000 | 12.5 | 19.5 |
+| this run at step 3000 | 8.9 | 20.9 |
+| this run at step 6500 | 14.3 | 19.2 |
+
+Effective experts = exp(entropy of the train slot shares).
+
+- **What the shares show:**
+  - In block 0, one expert takes a 0.25 slot share, which means every token picks it.
+  - In block 1, two experts take about 0.19 each, which also happened on proxy.
+  - Several experts are near zero: 5 in block 0 and 3 in block 1 on val at the end.
+- **What the biases show:**
+  - In all three kept checkpoints (5500–6500), all route biases rise together, about +0.019 per step. Their spread stays at exactly 0.520.
+  - So nearly every expert reads as below target on nearly every step, yet the hot experts stay hot.
+- **Status:** the cause is not found yet. Candidates:
+  - the sign rule against saturated sigmoid scores;
+  - which load the update sees (per-core shares with `n_loops=3`, gradient accumulation);
+  - a balance definition that differs between logging and update.
+- **Impact:** NLL still improves well, but part of the routed capacity is unused. This should be fixed before the long run.
