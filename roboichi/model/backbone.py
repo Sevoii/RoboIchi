@@ -124,8 +124,10 @@ class MoEFFN(nn.Module):
 
     @torch.no_grad()
     def update_bias(self, load, u):
-        """b_i += u * sign(mean_load - load_i); load [E] = this step's (token, slot) fractions (sums to 1)."""
-        self.route_bias += u * torch.sign(1.0 / self.n - load.to(self.route_bias))
+        """b_i += u * sign(mean_load - load_i); load [E] = this step's (token, slot) fractions (sums to 1). Differences
+        within float roundoff of the uniform target (relative 1e-5) count as balanced."""
+        d = 1.0 / self.n - load.to(self.route_bias)
+        self.route_bias += u * torch.sign(torch.where(d.abs() <= 1e-5 / self.n, torch.zeros_like(d), d))
 
     @torch.no_grad()
     def revive(self, e, src, noise):
@@ -147,6 +149,9 @@ class MoEFFN(nn.Module):
         B, L, d = x.shape
         k, mode = self.k, self.gate_mode
         flat = x.reshape(-1, d)
+        vb = None if valid is None else valid.reshape(-1).bool()
+        if vb is not None:  # non-finite values in padded rows are zeroed BEFORE any differentiable op (finite backward)
+            flat = torch.where(~vb[:, None] & ~torch.isfinite(flat), 0.0, flat)
         fresh = ids is None
         rin = flat
         if fresh and self.jitter > 0 and self.training:
@@ -168,8 +173,8 @@ class MoEFFN(nn.Module):
         else:
             if self.balance == "bias":  # bias steers selection only; gates stay unbiased
                 sel = logits + self.route_bias if mode == "softmax" else score + self.route_bias
-            else:
-                sel = score
+            else:  # sigmoid is monotone: rank the logits (raw scores tie when saturated at 0 or 1)
+                sel = score if mode == "softmax" else logits
             ids = sel.argmax(-1, keepdim=True) if k == 1 else sel.topk(k, dim=-1).indices  # [T, k]
         flat_ids = ids.reshape(-1)
         cached = None if fresh or self._cache is None or self._cache[0] is not key else self._cache[1]
@@ -186,12 +191,13 @@ class MoEFFN(nn.Module):
         z0 = flat.new_zeros((), dtype=torch.float32)
         stats = (z0, z0, z0, *(torch.zeros(self.n, device=x.device),) * 2, z0, torch.zeros(self.n, device=x.device), z0, z0)
         if cached is None:
-            v = torch.ones_like(gate[:, 0]) if valid is None else valid.reshape(-1).float()
-            vb = v > 0  # statistics use where() (not multiplication) so NaN / inf at padded positions cannot leak
-            n = v.sum()
+            if vb is None:
+                vb = torch.ones_like(gate[:, 0], dtype=torch.bool)
+            n = vb.sum().float()  # statistics use where() (not multiplication) so non-finite padding cannot leak
             nn_ = n.clamp(min=1)
-            # slot counts per expert, each (token, slot) pair weighing v / k: sums to n, no [T, k, E] temporary
-            counts = torch.zeros(self.n, device=x.device).scatter_add_(0, flat_ids, (v / k).repeat_interleave(k))
+            # exact integer slot counts per expert (valid tokens only), divided once by k: sums to n, no [T, k, E] temporary
+            icounts = torch.zeros(self.n, dtype=torch.long, device=x.device).scatter_add_(0, flat_ids, vb.repeat_interleave(k).long())
+            counts = icounts.float() / k
             frac = counts / nn_
             mean_p = torch.where(vb[:, None], probs, 0.0).sum(0) / nn_
             lb = self.n * (frac * mean_p).sum() if fresh else z0

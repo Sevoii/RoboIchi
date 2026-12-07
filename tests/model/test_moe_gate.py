@@ -298,11 +298,13 @@ def test_extreme_negative_logits_finite(gate, k):
     o2, _, st2 = m(x, ids)  # reuse through the cache
     assert torch.isfinite(o2[valid]).all() and float(st2[2]) == 0.0
     # gradients on the valid positions stay finite
-    xv = x.detach().clone().requires_grad_(True)
-    xv.data[~valid] = 0.0
+    xv = x.detach().clone().requires_grad_(True)  # original NaN padding kept
+    assert torch.isnan(xv[~valid]).any()
+    m.zero_grad()
     out, _, st = m(xv, valid=valid)
     (out[valid].pow(2).mean() + st[0] + st[1]).backward()
-    assert torch.isfinite(m.router.weight.grad).all()
+    assert torch.isfinite(m.router.weight.grad).all() and torch.isfinite(xv.grad).all()
+    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in m.parameters())
 
 
 def test_sigmoid_norm_gate_matches_log_space_reference():
@@ -373,15 +375,82 @@ def test_looped_output_and_grads_match_bruteforce(gate, k):
         torch.testing.assert_close(g1[n], p.grad, atol=1e-4, rtol=1e-4)
 
 
+def _coef(m, coefs):
+    with torch.no_grad():
+        m.router.weight.zero_()
+        m.router.weight[:, 0] = torch.tensor(coefs, dtype=torch.float32)
+    x = torch.randn(2, 8, D)
+    x[..., 0] = 1.0  # logits_e = coefs[e]
+    return x
+
+
+@pytest.mark.parametrize("coefs", [[-1000.0, -900.0, -800.0, -700.0], [20.0, 30.0, 40.0, 50.0], [-700.0, -1000.0, -800.0, -900.0]])
+@pytest.mark.parametrize("gate", ["sigmoid", "sigmoid_norm"])
+def test_saturated_selection_ranks_logits(gate, coefs):
+    m = _ffn(moe_gate=gate, moe_top_k=2)
+    x = _coef(m, coefs)
+    _, ids, _ = m(x)
+    top = sorted(range(4), key=lambda e: -coefs[e])[:2]
+    assert (ids.reshape(-1, 2)[:, 0] == top[0]).all() and (ids.reshape(-1, 2)[:, 1] == top[1]).all()
+    m1 = _ffn(moe_gate="sigmoid", moe_top_k=1)
+    x = _coef(m1, coefs)
+    assert (m1(x)[1] == top[0]).all()
+
+
+def test_forced_underflow_healthy_unselected_matches_stable_reference():
+    """All-negative router row; forced experts are the two saturated ones while expert 0 is healthy but unselected."""
+    coefs = [-1.0, -1000.0, -1001.0, -1100.0]
+    m = _ffn(moe_gate="sigmoid_norm", moe_top_k=2)
+    x = _coef(m, coefs)
+    forced = torch.tensor([1, 2]).expand(2, 8, 2).contiguous()
+    out, _, st = m(x, forced)
+    assert torch.isfinite(out).all() and all(torch.isfinite(t).all() for t in st)
+    lg = torch.tensor(coefs, dtype=torch.float64)[[1, 2]]
+    g = torch.softmax(torch.nn.functional.logsigmoid(lg), 0)  # [1 / (1 + e^-1), e^-1 / (1 + e^-1)]
+    assert float(g.sum()) == pytest.approx(1.0)
+    flat = x.reshape(-1, D)
+    ref = m.shared(flat) + sum(float(g[i]) * m.experts[e](flat) for i, e in enumerate([1, 2]))
+    torch.testing.assert_close(out.reshape(-1, D), ref, atol=1e-5, rtol=1e-5)
+    assert float(st[7]) / 16 == pytest.approx(0.5) and float(st[8]) / 16 == pytest.approx(float(g.max()), rel=1e-5)
+    # fresh routing with every logit saturated (healthy expert absent) stays finite as well
+    x = _coef(m, [-1000.0, -1010.0, -1020.0, -1030.0])
+    out, ids, st = m(x)
+    assert torch.isfinite(out).all() and float(st[0]) == float(st[0]) and torch.isfinite(st[5])
+    assert (ids.reshape(-1, 2)[:, 0] == 0).all()
+
+
+def test_balanced_large_load_leaves_bias_unchanged():
+    m = _ffn(moe_gate="sigmoid", moe_top_k=3, n_experts=3, moe_balance="bias")
+    x = torch.randn(1, 32768, D)
+    _, _, st = m(x)
+    assert st[3].unique().numel() == 1 and float(st[3][0]) == pytest.approx(32768 / 3, rel=1e-6)
+    m.update_bias(st[3] / st[2], 0.02)
+    assert torch.equal(m.route_bias, torch.zeros(3))
+    m.update_bias(torch.tensor([0.5, 0.3, 0.2]), 0.02)  # a real imbalance still moves it
+    assert m.route_bias[0] < 0 < m.route_bias[2]
+
+
+def test_default_softmax_top1_ids_unchanged_by_selection_rule():
+    m = _ffn()
+    x = torch.randn(2, 16, D)
+    _, ids, _ = m(x)
+    assert torch.equal(ids, m.router(x).float().softmax(-1).argmax(-1))
+
+
+def _bf16_close(a, b):
+    scale = float(b.float().abs().max()) + 1e-6
+    torch.testing.assert_close(a.float(), b.float(), atol=0.05 * scale, rtol=0.1)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
 @pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 4)])
 def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
-    """End-to-end (gates, routed sum, router and expert grads) grouped vs looped, with fresh and forced routing,
-    including forced ids that leave most experts with empty segments."""
+    """Fresh routing and forced routing (leaving most experts with empty segments): output and every parameter
+    gradient, elementwise, grouped vs looped."""
     m = _ffn(moe_gate=gate, moe_top_k=k, n_experts=8).cuda()
     x = torch.randn(2, 32, D, device="cuda")
     w = torch.randn(2, 32, D, device="cuda")
-    forced = (torch.arange(k, device="cuda") + 1).expand(2, 32, k)  # experts 1..k only; others empty
+    forced = (torch.arange(k, device="cuda") + 1).expand(2, 32, k).contiguous()
     forced = forced if k > 1 else forced.reshape(2, 32)
 
     def run(grouped, ids):
@@ -389,22 +458,56 @@ def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
         m._cache = None
         m._use_grouped = lambda flat: grouped
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            out, out_ids, st = m(x, ids)
+            out, out_ids, _ = m(x, ids)
         (out.float() * w).sum().backward()
-        return out.float(), out_ids, {n: p.grad.clone() if p.grad is not None else torch.zeros_like(p)
+        return out.float(), out_ids, {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p))
                                       for n, p in m.named_parameters()}
 
-    for ids in (None, forced.contiguous()):
-        if ids is None:
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                m._use_grouped = lambda flat: False
-                m._cache = None
-                _, ids0, _ = m(x)
-            ids = ids0
-        oa, _, ga = run(True, ids)
-        ob, _, gb = run(False, ids)
-        torch.testing.assert_close(oa, ob, atol=5e-2, rtol=5e-2)
-        for n in ga:
-            torch.testing.assert_close(ga[n], gb[n], atol=0.5, rtol=0.1) if "experts" not in n else \
-                torch.testing.assert_close(ga[n].float().norm(), gb[n].float().norm(), atol=0.5, rtol=0.1)
-    del m._use_grouped
+    try:
+        for ids in (None, forced):
+            oa, ia, ga = run(True, ids)  # fresh routing is decided inside each run
+            ob, ib, gb = run(False, ids)
+            assert torch.equal(ia, ib)
+            _bf16_close(oa, ob)
+            for n in ga:
+                _bf16_close(ga[n], gb[n])
+    finally:
+        del m._use_grouped
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
+@pytest.mark.parametrize("forced", [False, True])
+def test_compiled_grouped_backbone_gpu(forced):
+    """torch.compile'd backbone on the grouped path: top-k routing, 2 loops (reuse), forced ids with empty segments."""
+    pytest.importorskip("triton")
+    from roboichi.model.backbone import Backbone
+    cfg = preset("tiny", moe_gate="sigmoid_norm", moe_top_k=2, n_experts=8)
+    torch.manual_seed(0)
+    bb = Backbone(cfg).cuda()
+    x = torch.randn(2, 32, D, device="cuda")
+    w = torch.randn(2, 32, D, device="cuda")
+    valid = torch.ones(2, 32, dtype=torch.bool, device="cuda")
+    fid = torch.zeros(cfg.n_core, 2, 32, 2, dtype=torch.long, device="cuda")
+    fid[..., 1] = 1  # only experts 0 and 1 used: six empty segments
+    fid = fid if forced else None
+
+    def run(fn):
+        bb.zero_grad()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            h, ids, aux = fn(x, valid, fid)
+        (h.float() * w).sum().backward()
+        return h.float(), ids, {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p))
+                                for n, p in bb.named_parameters()}
+
+    hc, ic, gc = run(torch.compile(bb))  # compiled, grouped (bf16 autocast, CUDA); fresh ids decided inside
+    fid = ic  # eager reference is forced with the ids the compiled run chose (bf16 near-ties may differ otherwise)
+    orig = MoEFFN._use_grouped
+    MoEFFN._use_grouped = lambda self, flat: False
+    try:
+        ho, io, go = run(bb)  # eager looped reference
+    finally:
+        MoEFFN._use_grouped = orig
+    assert torch.equal(ic, io)
+    _bf16_close(hc, ho)
+    for n in go:
+        _bf16_close(gc[n], go[n])
