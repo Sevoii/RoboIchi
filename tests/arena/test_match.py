@@ -440,3 +440,19 @@ def test_sampling_stays_on_cpu(export_dir):
     logits = torch.tensor([[0.0, -float("inf"), 1.0] + [-float("inf")] * 43] * 5)
     pick = ag._pick(logits)
     assert pick.device.type == "cpu" and set(pick.tolist()) <= {0, 2}
+
+
+def test_logit_bias_space_export_loads_in_arena(tmp_path):
+    cfg = {"model": {"preset": "tiny", "n_prelude": 1, "n_core": 1, "n_coda": 1, "n_loops": 2, "moe_gate": "sigmoid_norm",
+                     "moe_top_k": 2, "moe_bias_space": "logit"}, "moe": {"balance": "bias"}, "data": {"max_len": 2048}}
+    model = MahjongModel(model_config_from_json(cfg))
+    for f in model.modules():
+        if hasattr(f, "route_bias"):
+            f.route_bias.copy_(torch.linspace(-1.0, 1.0, f.n))
+    ckptio.export_model(tmp_path / "best_1", model.state_dict(), 1, cfg)
+    ag = ModelAgent(tmp_path / "best_1", device="cpu", amp=None)
+    assert ag.mcfg.moe_bias_space == "logit"
+    fa = [f for f in ag.model.modules() if hasattr(f, "route_bias")]
+    assert fa and all(f.bias_space == "logit" and f.route_bias.abs().sum() > 0 for f in fa)
+    old = json.loads(json.dumps(cfg)); del old["model"]["moe_bias_space"]  # artifacts from before the option
+    assert model_config_from_json(old).moe_bias_space == "score"

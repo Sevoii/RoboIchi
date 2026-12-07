@@ -288,3 +288,32 @@ def test_resume_requires_same_bias_space(tmp_path, small_batches):
     ck = _mk(_cfg(*base), "a", tmp_path, small_batches).save()
     with pytest.raises(ValueError, match="moe_bias_space"):
         _mk(_cfg(*base, "model.moe_bias_space=\"logit\""), "b", tmp_path, small_batches).load(ck)
+
+
+def test_bias_space_resume_effective_space(tmp_path, small_batches):
+    """Old checkpoints (no key) resume as "score"; softmax bias routing biases logits either way; loss mode ignores it;
+    a logit-space run resumes with its nonzero bias and the same routes."""
+    sig = ("model.moe_gate=\"sigmoid_norm\"", "model.moe_top_k=2", "moe.balance=\"bias\"")
+    a = _mk(_cfg(*sig), "a", tmp_path, small_batches)
+    ck = a.save()
+    _mk(_cfg(*sig, "model.moe_bias_space=\"score\""), "a2", tmp_path, small_batches).load(ck)  # explicit default
+    ck = _mk(_cfg("moe.balance=\"bias\""), "s", tmp_path, small_batches).save()  # softmax gate
+    _mk(_cfg("moe.balance=\"bias\"", "model.moe_bias_space=\"logit\""), "s2", tmp_path, small_batches).load(ck)
+    ck = _mk(_cfg(), "l", tmp_path, small_batches).save()  # loss mode
+    _mk(_cfg("model.moe_bias_space=\"logit\""), "l2", tmp_path, small_batches).load(ck)
+    lg = (*sig, "model.moe_bias_space=\"logit\"")
+    t = _mk(_cfg(*lg), "g", tmp_path, small_batches)
+    t.train_step()
+    for f in t.model.modules():
+        if hasattr(f, "route_bias"):
+            f.route_bias.copy_(torch.linspace(-1.0, 1.0, f.n))
+    ck = t.save()
+    u = _mk(_cfg(*lg), "g2", tmp_path, small_batches)
+    u.load(ck)
+    for fa, fb in zip([m for m in t.model.modules() if hasattr(m, "route_bias")],
+                      [m for m in u.model.modules() if hasattr(m, "route_bias")]):
+        assert fb.bias_space == "logit"
+        assert torch.equal(fa.route_bias, fb.route_bias)
+        x = torch.randn(2, 5, fa.router.in_features)
+        with torch.no_grad():
+            assert torch.equal(fa(x)[1], fb(x)[1])

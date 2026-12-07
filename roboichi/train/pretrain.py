@@ -736,7 +736,15 @@ class Trainer:
         if mine is not None and saved_index != mine:
             raise ValueError(f"cannot resume: dataset index changed: saved {saved_index!r} != current {mine!r}")
 
-    ROUTING_KEYS = ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div", "n_experts", "moe_bias_space")
+    ROUTING_KEYS = ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div", "n_experts")
+
+    @staticmethod
+    def effective_bias_space(m):
+        """Where the selection bias actually goes: None without bias balancing, "logit" for softmax gates (always biased
+        logits), else moe_bias_space. Only a change of this (the stored offsets' units) blocks a resume."""
+        if m.moe_balance != "bias":
+            return None
+        return "logit" if m.moe_gate == "softmax" else m.moe_bias_space
 
     def check_routing_config(self, saved):
         """Routing options change behaviour without changing weight shapes; resuming across a change would silently mix
@@ -747,6 +755,9 @@ class Trainer:
         old = preset(m.pop("preset"), **m)
         bad = [f"{k}: saved {getattr(old, k)!r} != current {getattr(self.mcfg, k)!r}"
                for k in self.ROUTING_KEYS if getattr(old, k) != getattr(self.mcfg, k)]
+        if self.effective_bias_space(old) != self.effective_bias_space(self.mcfg):
+            bad.append(f"moe_bias_space: saved {old.moe_bias_space!r} != current {self.mcfg.moe_bias_space!r} "
+                       "(selection-bias units differ)")
         if bad:
             raise ValueError("cannot resume: routing config changed: " + "; ".join(bad))
 

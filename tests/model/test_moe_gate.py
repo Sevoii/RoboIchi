@@ -682,3 +682,20 @@ def test_bias_space_saturated_scores_do_not_herd():
     assert (picks["score"] == 0).any(-1).all()  # herding: expert 0 is in every token's top-2
     assert torch.equal(picks["logit"], (logits + m.route_bias).topk(2, -1).indices)
     assert (picks["logit"] == 0).any(-1).float().mean() < 0.6  # the router's ranking still decides
+
+
+@pytest.mark.parametrize("space", ["score", "logit"])
+def test_forced_and_reused_ids_ignore_selection_bias(space):
+    """Forced / reused routing bypasses the selection bias: changing the bias between calls changes neither the routes
+    nor the gates, which come from the current unbiased router outputs."""
+    m = _ffn(moe_gate="sigmoid_norm", moe_top_k=2, n_experts=8, moe_balance="bias", moe_bias_space=space)
+    x = torch.randn(2, 6, D)
+    _, ids, _ = m(x)
+    forced = ids.clone()
+    out1, ids1, _ = m(x, ids=forced)
+    with torch.no_grad():
+        m.route_bias.copy_(torch.linspace(5.0, -5.0, 8))
+    out2, ids2, _ = m(x, ids=forced)
+    assert torch.equal(ids1, forced) and torch.equal(ids2, forced)
+    torch.testing.assert_close(out1, out2)
+    torch.testing.assert_close(out2, _ref(m, x, forced), atol=1e-5, rtol=1e-5)

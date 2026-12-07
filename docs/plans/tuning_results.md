@@ -414,7 +414,9 @@ What the check shows:
 - Caveat: the router is frozen in this check. In training it adapts, so a real run must confirm the result.
 
 **Proposed fix.**
-- A `moe.bias_space = "score" | "logit"` option.
+- A `model.moe_bias_space = "score" | "logit"` option.
+  - `moe.bias_update` (u) is in the units of the chosen selection space. In logit space, 0.02 scales the ranking odds by about 1.02 per step.
+  - Resuming is blocked only when the effective space changes: sigmoid gates with bias balancing.
   - "score" keeps today's behaviour for old checkpoints.
   - The gate_b configs switch to "logit".
   - Resuming with a different value is a config change.
