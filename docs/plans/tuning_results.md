@@ -421,3 +421,35 @@ What the check shows:
   - The gate_b configs switch to "logit".
   - Resuming with a different value is a config change.
 - Validate with one proxy run (against gate_b's 0.5424) and one base check of 650 steps (against base gate_b's 0.6221), watching per-step effective experts.
+
+### 10.2 Validation of `model.moe_bias_space = "logit"` (2026-12-07, branch `wp/biasspace`)
+
+Setup:
+- Daytime limits, WSL, compile on.
+- Proxy runs (`gb_score`, `gb_logit`): the gate_b sweep settings, 100M tokens, same seed. The only difference is the bias space.
+- Base run (`base_gb_logit`): 650 steps, LR 2e-3, 65,536 tokens/step, no EMA. It is compared with `base_gate_b` (§9), which ran on pre-expertfast code; the init is the same after the fix in 93014ea.
+- Balance columns are measured over the last 20% of training steps; val columns at the last eval.
+
+| run | val NLL | acc_w | tok/s | per-step effective experts, block 0 / 1 (worst) | per-step max share | dead experts per step | val effective experts | val experts < 0.5% |
+|---|---|---|---|---|---|---|---|---|
+| proxy, score (control) | **0.5442** | 0.7932 | 109.0k | 25.4 (18.5) / 25.5 (18.7) | 0.12 | 0.3 / 0.4 | 19.8 / 29.0 | 3 / 0 |
+| proxy, **logit** | 0.5446 | 0.7940 | 109.2k | **31.9 (31.8) / 32.0 (31.9)** | **0.037** | **0 / 0** | **32.0 / 32.0** | **0 / 0** |
+| base, score (`base_gate_b`, §9) | **0.6221** | 0.7682 | 27.3k | 24.0 (17.3) / 23.7 (16.4) | 0.12–0.13 | 0.5 / 1.5 | 29.2 / 22.0 | 0 / 2 |
+| base, **logit** | 0.6242 | 0.7688 | 29.5k | **30.0 (28.3) / 31.9 (31.7)** | 0.07 / 0.04 | 0.5 / 0 | **31.9 / 32.0** | **0 / 0** |
+| base 5 h, score (§10, steps 5200–6500) | — | — | 29.9k | 15.2 (7.2) / 23.6 (17.4) | 0.19 / 0.14 | 7.5 / 1.2 | 22.4 / 26.9 | 5 / 2 |
+
+Findings:
+- **The fix works mechanically.** Per-step balance is near perfect, herding is gone, and no expert dies, on both proxy and base.
+- **NLL is unchanged at these budgets.**
+  - Proxy: +0.0004, within the 0.0013 noise.
+  - Base: +0.0021 against a run on older code, about 1.6× noise; accuracy is equal.
+  - So the imbalance was not costing quality at 42–100M tokens.
+- **Speed is unchanged.** The base tok/s difference comes from the code version (expertfast), not the routing.
+- **The bias now does real work.**
+  - At the end, logit-space biases span 4–12 logits (std 0.8–2.5). Score-space biases spanned 0.12–0.16.
+  - In other words, the router's own preferences are concentrated, and the bias overrides them to spread the load.
+  - The gates stay unbiased, so the preferred experts still carry most of the output. On base block 0, the mean top gate is 0.73 and the router entropy of the mean distribution is 2.04 of 3.47.
+  - Every expert now gets tokens and gradients each step. That may matter more for long runs and for RL fine-tuning than these short runs can show.
+- **Tests:** in WSL with the GPU, 304 passed and 5 skipped. Codex approved, with three low notes, all fixed in 30c85fa.
+- **Recommendation:** use `"logit"` for new gate_b runs. It is free, removes a pathology and keeps every expert trained. The quality case beyond that is unproven.
+  - It cannot be switched on mid-run: resuming the 5 h checkpoint needs `"score"`.
