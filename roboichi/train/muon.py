@@ -12,6 +12,7 @@ import math
 
 import torch
 from torch.optim import Muon
+from torch.optim._muon import muon as _torch_muon
 
 
 def _batched_newton_schulz(x, ns_coefficients, ns_steps, eps):
@@ -41,6 +42,27 @@ def _adjusted_lr(lr, adjust_lr_fn, shape):
 
 
 class BatchedMuon(Muon):
+    """workspace_mib caps the stacked fp32 input of one batched chunk (NS intermediates are ~bf16 multiples of it).
+    It is an attribute, not a param-group key, so state_dict()/param_groups stay identical to torch's."""
+
+    def __init__(self, params, *args, workspace_mib=64, **kwargs):
+        super().__init__(params, *args, **kwargs)
+        self.workspace_bytes = int(workspace_mib * 2**20)
+
+    @staticmethod
+    def _validate(group, params, grads):
+        if len(group["ns_coefficients"]) != 3:
+            raise ValueError("Coefficients must be a tuple of exactly 3 values")
+        if group["ns_steps"] >= 100:
+            raise ValueError("Number of steps must be less than 100 for computational efficiency")
+        for p, g in zip(params, grads):
+            if torch.is_complex(p):
+                raise RuntimeError("Muon does not support complex parameters")
+            if g.is_sparse:
+                raise RuntimeError("Muon does not support sparse gradients")
+            if p.ndim != 2 or g.ndim != 2:
+                raise ValueError(f"Muon only supports 2D parameters whereas we found a parameter with size: {p.size()}")
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -48,35 +70,49 @@ class BatchedMuon(Muon):
             with torch.enable_grad():
                 loss = closure()
         for group in self.param_groups:
-            params, grads, bufs = [], [], []
+            params, grads = [], []
             for p in group["params"]:
-                if p.grad is None:
-                    continue
-                if torch.is_complex(p):
-                    raise RuntimeError("Muon does not support complex parameters")
-                if p.grad.is_sparse:
-                    raise RuntimeError("Muon does not support sparse gradients")
+                if p.grad is not None:
+                    params.append(p)
+                    grads.append(p.grad)
+            if not params:
+                continue
+            self._validate(group, params, grads)  # before any state creation or mutation
+            lr, wd, mom, nesterov = group["lr"], group["weight_decay"], group["momentum"], group["nesterov"]
+            if isinstance(lr, torch.Tensor):
+                lr = float(lr)
+            bufs = []
+            for p in params:
                 state = self.state[p]
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(p.grad, memory_format=torch.preserve_format)
-                params.append(p)
-                grads.append(p.grad)
                 bufs.append(state["momentum_buffer"])
-            if not params:
-                continue
-            lr, wd, mom = group["lr"], group["weight_decay"], group["momentum"]
-            if isinstance(lr, torch.Tensor):
-                lr = float(lr)
-            torch._foreach_lerp_(bufs, grads, 1 - mom)
-            updates = torch._foreach_lerp(grads, bufs, mom) if group["nesterov"] else bufs
-            torch._foreach_mul_(params, 1 - lr * wd)
+
+            # Non-fp32 params without Nesterov: upstream's NS aliases the momentum buffer (bf16 cast is a no-op and
+            # the in-place norm division rewrites the buffer), so reproduce it by delegating to torch's own step.
+            fast = [i for i, p in enumerate(params) if p.dtype == torch.float32 or nesterov]
+            slow = [i for i, p in enumerate(params) if not (p.dtype == torch.float32 or nesterov)]
+            if slow:
+                _torch_muon([params[i] for i in slow], [grads[i] for i in slow], [bufs[i] for i in slow],
+                            lr=lr, weight_decay=wd, momentum=mom, nesterov=nesterov,
+                            ns_coefficients=group["ns_coefficients"], ns_steps=group["ns_steps"], eps=group["eps"],
+                            adjust_lr_fn=group["adjust_lr_fn"], has_complex=False)
 
             buckets = {}
-            for i, p in enumerate(params):
-                buckets.setdefault((tuple(p.shape), p.dtype, p.device), []).append(i)
+            for i in fast:
+                buckets.setdefault((tuple(params[i].shape), params[i].dtype, params[i].device), []).append(i)
             for (shape, dtype, _), idx in buckets.items():
-                x = torch.stack([updates[i] for i in idx]) if len(idx) > 1 else updates[idx[0]].unsqueeze(0)
-                out = _batched_newton_schulz(x, group["ns_coefficients"], group["ns_steps"], group["eps"])
-                torch._foreach_add_([params[i] for i in idx], list(out.to(dtype).unbind(0)),
-                                    alpha=-_adjusted_lr(lr, group["adjust_lr_fn"], shape))
+                cap = max(1, self.workspace_bytes // (4 * shape[0] * shape[1]))
+                alpha = -_adjusted_lr(lr, group["adjust_lr_fn"], shape)
+                for k in range(0, len(idx), cap):
+                    ch = idx[k:k + cap]
+                    cp, cg, cb = [params[i] for i in ch], [grads[i] for i in ch], [bufs[i] for i in ch]
+                    torch._foreach_lerp_(cb, cg, 1 - mom)
+                    upd = torch._foreach_lerp(cg, cb, mom) if nesterov else cb
+                    x = torch.stack(upd)
+                    del upd
+                    out = _batched_newton_schulz(x, group["ns_coefficients"], group["ns_steps"], group["eps"])
+                    del x
+                    torch._foreach_mul_(cp, 1 - lr * wd)
+                    torch._foreach_add_(cp, list(out.to(dtype).unbind(0)), alpha=alpha)
         return loss
