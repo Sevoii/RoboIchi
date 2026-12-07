@@ -248,3 +248,30 @@ GPU time used so far:
 - About 4.5 h on Windows: 11 proxy runs plus base_lr4.
 - About 3 h in WSL: 2 base runs plus 5 MoE runs.
 - About 1.3 h in WSL: gate_a and gate_b (gate_b took 42 min wall time).
+
+## 7. gate_b speed: stacked experts (`wp/expertfast`)
+
+Setup: WSL, `torch.compile` on, BatchedMuon, gate_b flags, `scripts/bench_speed.py`. Runs are paired in the same session, run twice each, master vs branch.
+
+| Preset | master tok/s | branch tok/s | Mean gain | Peak memory |
+|---|---|---|---|---|
+| proxy, 32k tokens/batch | 86.1k / 91.6k | 99.5k / 93.6k | +9% | 4.22 GB, both |
+| base, 16k tokens/batch, 65k tokens/step | 24.8k / 25.8k | 27.4k / 26.6k | +7% | 7.0 GB, both |
+
+What the branch changes:
+- Routed experts are stored as stacked `[E, ·, ·]` parameters, so there is no per-call `torch.stack`.
+- Dispatch and gather use custom autograd functions with no atomic `index_add_`.
+- BatchedMuon orthogonalises 3-D params per expert slice.
+
+Profile findings:
+- On sm86, `torch._grouped_mm` falls back to one `mm` per expert.
+- In the MoE-block microbench, gate_b drops from 59.5 ms to 45.6 ms (grouped path) and 37.5 ms (padded path).
+
+Correctness:
+- With master's weights loaded (old keys through the load hook), all paths give master's losses to within 1e-5.
+- The seeded init is not bit-identical to the old layout.
+
+Padded `bmm` path (`model.moe_impl="padded"`):
+- Its capacity is data-dependent. Under compile this caused a graph break that left it at 79–82k tok/s, slower than grouped.
+- With `TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1` it is pathological: 1.6k tok/s, 28 s per step, 7 GB.
+- It is kept as an opt-in, and `auto` = grouped.

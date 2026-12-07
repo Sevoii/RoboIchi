@@ -23,7 +23,11 @@ Linux PyTorch ships Triton, so `torch.compile` (inductor) works. That gives +35%
 - **Tokenizer.**
   - Build it with `CARGO_BUILD_JOBS=4 nice -n 10 maturin develop --release -m riichienv_ext/Cargo.toml`.
   - `riichienv_ext/Cargo.toml` uses a relative path to `third_party/RiichiEnv/riichienv-core`.
-- **Not set up in WSL.** `libriichi` (Mortal, AGPL) and the `riichienv` Python package are not installed. They are only needed for the Mortal benchmark and the riichienv_ext Python tests, which still run on Windows.
+- **libriichi (Mortal, AGPL; python module `riichi`).** Built into the venv on 2026-12-07 for the head-to-head arena:
+  - `. ~/.cargo/env && CARGO_BUILD_JOBS=4 nice -n 15 maturin develop --release -m libriichi/Cargo.toml --features pymod` (about 30 s).
+  - `tests/mortal/test_head_to_head.py` passes (3 tests, CPU).
+  - Only AGPL code in `roboichi/agents/` imports it.
+- **Not set up in WSL.** The upstream `riichienv` Python package is not installed. It is only needed for the riichienv_ext Python tests, which still run on Windows.
 
 ## Running
 
