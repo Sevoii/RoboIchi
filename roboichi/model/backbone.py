@@ -59,6 +59,43 @@ class SwiGLU(nn.Module):
         return self.down(F.silu(g) * u)
 
 
+class _TokGather(torch.autograd.Function):
+    """out = flat.to(bf16)[fidx]: gather token rows into dispatch slots. Every token owns exactly k slots, listed
+    token-major in ``bidx`` [T*k], so the backward is a gather + sum over those k slots (accumulated in fp32), with no
+    atomics (index_select's backward is an index_add_ with colliding indices)."""
+
+    @staticmethod
+    def forward(ctx, flat, fidx, bidx, k):
+        ctx.save_for_backward(bidx)
+        ctx.k, ctx.dt = k, flat.dtype
+        return flat.to(torch.bfloat16).index_select(0, fidx)
+
+    @staticmethod
+    def backward(ctx, g):
+        (bidx,) = ctx.saved_tensors
+        r = g.index_select(0, bidx)
+        return r.view(-1, ctx.k, r.shape[-1]).float().sum(1).to(ctx.dt), None, None, None
+
+
+class _RowGather(torch.autograd.Function):
+    """out = y[idx] with ``idx`` injective: the backward is the inverse gather ``g[inv]`` (rows of y that nobody read
+    get zero; ``mask`` marks the rows that were read, None when idx is a permutation)."""
+
+    @staticmethod
+    def forward(ctx, y, idx, inv, mask):
+        ctx.save_for_backward(inv, mask) if mask is not None else ctx.save_for_backward(inv)
+        ctx.masked = mask is not None
+        return y.index_select(0, idx)
+
+    @staticmethod
+    def backward(ctx, g):
+        inv = ctx.saved_tensors[0]
+        r = g.index_select(0, inv)
+        if ctx.masked:
+            r = r * ctx.saved_tensors[1][:, None].to(r.dtype)
+        return r, None, None, None
+
+
 class MoEFFN(nn.Module):
     """Always-on shared expert + top-k routed experts (dropless sort/gather dispatch).
 
@@ -133,10 +170,10 @@ class MoEFFN(nn.Module):
         bf = torch.bfloat16
         order, inv, offs = route[:3]
         up, down = self.experts_up.to(bf), self.experts_down.to(bf)  # [E, 2h, d], [E, d, h]
-        xs = flat.index_select(0, order // self.k).to(bf)
+        xs = _TokGather.apply(flat, order // self.k, inv, self.k)
         g, u = torch._grouped_mm(xs, up.transpose(1, 2), offs=offs).chunk(2, dim=-1)
         ys = torch._grouped_mm(F.silu(g) * u, down.transpose(1, 2), offs=offs)
-        return ys.index_select(0, inv)
+        return _RowGather.apply(ys, inv, order, None)
 
     PAD_BUCKET = 256
 
@@ -154,19 +191,24 @@ class MoEFFN(nn.Module):
             dest_sorted = se * C + (pos - (offs.long() - rows)[se])
             gather = torch.zeros(self.n * C, dtype=order.dtype, device=order.device)
             gather[dest_sorted] = order // self.k
-            cache["pad"] = (C, gather, dest_sorted[inv])
+            dest = dest_sorted[inv]
+            slot_row = torch.zeros(self.n * C, dtype=order.dtype, device=order.device)  # slot -> token-major row
+            slot_row[dest] = torch.arange(N, device=order.device)
+            used = torch.zeros(self.n * C, dtype=torch.bool, device=order.device)
+            used[dest] = True
+            cache["pad"] = (C, gather, dest, slot_row, used)
         return cache["pad"]
 
     def _padded(self, flat, route):
         """Same math with two batched matmuls over a [E, C, d] padded buffer (padding rows are computed
         and discarded; their gradients are zero)."""
         bf = torch.bfloat16
-        C, gather, dest = self._pad_plan(route)
+        C, gather, dest, slot_row, used = self._pad_plan(route)
         up, down = self.experts_up.to(bf), self.experts_down.to(bf)
-        xs = flat.index_select(0, gather).to(bf).view(self.n, C, -1)
+        xs = _TokGather.apply(flat, gather, dest, self.k).view(self.n, C, -1)
         g, u = torch.bmm(xs, up.transpose(1, 2)).chunk(2, dim=-1)
         ys = torch.bmm(F.silu(g) * u, down.transpose(1, 2))
-        return ys.view(self.n * C, -1).index_select(0, dest)
+        return _RowGather.apply(ys.view(self.n * C, -1), dest, slot_row, used)
 
     def _compute(self, flat, route):
         if not self._use_grouped(flat) or self.impl == "looped":

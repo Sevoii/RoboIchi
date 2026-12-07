@@ -99,8 +99,9 @@ def test_expert_div_widths():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
+@pytest.mark.parametrize("impl", ["grouped", "padded"])
 @pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 4)])
-def test_grouped_matches_looped_gpu(gate, k):
+def test_grouped_matches_looped_gpu(gate, k, impl):
     m = _ffn(moe_gate=gate, moe_top_k=k).cuda()
     x = torch.randn(2, 64, D, device="cuda")
     flat = x.reshape(-1, D)
@@ -108,7 +109,7 @@ def test_grouped_matches_looped_gpu(gate, k):
         assert m._use_grouped(flat)
         _, ids, _ = m(x)
         route = m._route(ids.reshape(-1))
-        a, b = m._grouped(flat, route), m._looped(flat, route)
+        a, b = getattr(m, f"_{impl}")(flat, route), m._looped(flat, route)
     torch.testing.assert_close(a.float(), b.float(), atol=3e-2, rtol=3e-2)
 
 
@@ -444,8 +445,9 @@ def _bf16_close(a, b):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped GEMM needs CUDA")
+@pytest.mark.parametrize("impl", ["grouped", "padded"])
 @pytest.mark.parametrize("gate,k", [("softmax", 1), ("sigmoid", 2), ("sigmoid_norm", 4)])
-def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
+def test_grouped_full_forward_backward_matches_looped_gpu(gate, k, impl):
     """Fresh routing and forced routing (leaving most experts with empty segments): output and every parameter
     gradient, elementwise, grouped vs looped."""
     m = _ffn(moe_gate=gate, moe_top_k=k, n_experts=8).cuda()
@@ -458,8 +460,10 @@ def test_grouped_full_forward_backward_matches_looped_gpu(gate, k):
         m.zero_grad()
         m._cache = None
         m._use_grouped = lambda flat: grouped
+        m.impl = impl
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out, out_ids, _ = m(x, ids)
+            out = m(out, out_ids if ids is None else ids)[0]  # second loop reuses the cached plan
         (out.float() * w).sum().backward()
         return out.float(), out_ids, {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p))
                                       for n, p in m.named_parameters()}
