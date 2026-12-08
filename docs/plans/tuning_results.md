@@ -539,3 +539,52 @@ Findings:
 - **The first dense proxy attempt died** at step 430 with a generic `CUDA error: unknown error`, probably a WSL/driver fault. The same code ran cleanly on base and on the rerun. The log is kept as `runs/sweep_dense_crashed.log` in WSL.
 - **Open question:** does MoE pull ahead with far more tokens (a full epoch is about 4B)? These runs reach 100M on proxy and 43M on base.
   - The clean test is a dense run matched to `base_gb_5h`: 6,500 steps, 426M tokens, EMA 0.999, against 0.4822 raw and 0.4803 EMA.
+
+### 10.5 Matched long run: dense core vs gate_b at 426M tokens (2026-12-07)
+
+`base_dense_5h` uses the same settings as `base_gb_5h` (§10) except for the dense core from §10.4:
+- base config, 6,500 steps (426M tokens), LR 2e-3, 65,536 tokens/step, EMA 0.999 from step 0;
+- same seed and data stream; evaluated every 500 steps.
+
+Execution:
+- Daytime limits until step 839, then a resume at full resources.
+- torch.compile crashed twice at the same point, steps 5220 and 5240 (see below). The run resumed from step 5000 in eager mode and finished there.
+- Eager and compiled give identical losses: the step-5240 loss was 0.8048 in both.
+
+| step | tokens | gate_b raw | gate_b EMA | dense raw | dense EMA | dense − gate_b (EMA) |
+|---|---|---|---|---|---|---|
+| 1000 | 66M | 0.6204 | 0.9100 | 0.6192 | 0.8919 | −0.0181 |
+| 2000 | 131M | 0.5581 | 0.5761 | 0.5558 | 0.5728 | −0.0033 |
+| 3000 | 197M | 0.5305 | 0.5169 | 0.5306 | 0.5155 | −0.0013 |
+| 4000 | 262M | 0.5097 | 0.4976 | 0.5069 | 0.4962 | −0.0015 |
+| 5000 | 328M | 0.4968 | 0.4888 | 0.4960 | 0.4877 | −0.0011 |
+| 6000 | 393M | 0.4840 | 0.4825 | 0.4828 | 0.4813 | −0.0012 |
+| 6500 | 426M | 0.4822 | 0.4803 | **0.4814** | **0.4792** | −0.0011 |
+
+Final accuracy with EMA weights:
+
+| | weighted | riichi | push/fold | call | near tenpai |
+|---|---|---|---|---|---|
+| gate_b | 0.8138 | 0.780 | 0.758 | 0.935 | 0.815 |
+| dense | **0.8142** | **0.787** | **0.762** | 0.936 | 0.815 |
+
+| | params | tok/s at full resources, compiled | peak memory |
+|---|---|---|---|
+| gate_b | 76.3M total, 43.3M active | 29.9k | 7.3 GB |
+| dense | 43.2M | **34.1k** (eager 28.5k) | 5.6 GB compiled, 6.4 GB eager |
+
+Findings:
+- **Dense matches or beats gate_b at every eval point**, by a steady 0.001–0.002 EMA NLL from 200M tokens to the end. That margin is about noise-sized, but it is consistent.
+  - There is no sign of MoE pulling ahead as tokens grow, at least up to 426M, about 10% of one epoch.
+  - Accuracy is equal or slightly better.
+- **Dense is 14% faster when compiled,** with 43% fewer parameters and 1.7 GB less memory.
+- **Recommendation: a dense core for the main pretraining run and for RL.**
+  - It is simpler: no routing, no balancing and no routing replay.
+  - It is faster for self-play.
+  - The `best_00006500` export of `base_dense_5h` (EMA) is the best checkpoint so far.
+
+**torch.compile crash on the dense path.**
+- `CUDA driver error: unknown error` occurred inside an inductor-generated backward kernel (`triton_poi_fused_new_zeros_*`). It is reproducible: two runs from the step-5000 checkpoint both died near step 5220–5240. The first dense proxy attempt died at step 430 the same way.
+- Eager mode passes the same batches, and Windows logged no driver reset. So this is a compile bug triggered by a specific batch shape, not hardware and not model code.
+- The gate_b model compiles to different kernels and has not hit it.
+- **Open:** find the triggering shape, by replaying the data stream from step 5000 and logging batch shapes. Then work around it, for example by padding to a multiple or marking dynamic dims, or try a newer PyTorch, before the long dense run.
