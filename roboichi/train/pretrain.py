@@ -525,12 +525,12 @@ class Trainer:
             n_ = int(np.prod(sh_))
             mcpu.append(torch.tensor(flat[off:off + n_]).reshape(sh_))
             off += n_
-        frozen, sm = [], None
+        sm = None
         if self.moe:
             valid_n, assign, psum, ent_sum, rows = mcpu
             sm = moe_summary(valid_n, assign, psum, ent_sum)
         frozen = []  # an expert that got no rows all window must not be touched by the optimizers: snapshot its slice
-        for f, row in zip(cores, rows):  # (stacked expert params carry it as an all-zero gradient slice)
+        for f, row in zip(cores, rows if self.moe else []):  # (stacked expert params carry it as an all-zero gradient slice)
             for e in torch.nonzero(row == 0).flatten().tolist():
                 for p in (f.experts_up, f.experts_down):
                     sts = [st for opt in self.opts.values() if (st := opt.state.get(p)) is not None and "momentum_buffer" in st]
