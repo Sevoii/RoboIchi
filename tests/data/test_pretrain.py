@@ -199,14 +199,18 @@ def test_trainer_fast_forward_uses_placeholders_and_falls_back():
     assert list(tr._fast_forward(10)) == [] and calls == [10]
 
 
-@pytest.mark.parametrize("workers", [0, 2, 3])
-def test_cursor_resume_matches_the_stream(sample_index, workers):
+@pytest.mark.parametrize("workers,ds_kw,bucket", [
+    (0, {}, 8), (2, {}, 8), (3, {}, 8),
+    (2, {"seat": "all"}, 13),  # windows start inside a game
+    (2, {"seat": "all", "views": ("omniscient",)}, 8),  # one sample per game
+])
+def test_cursor_resume_matches_the_stream(sample_index, workers, ds_kw, bucket):
     """Resume from per-worker cursors (no skipped game is read) and get exactly the rest of the stream."""
     from roboichi.data.pretrain import CURSOR, is_skipped
 
     def loader(**kw):
-        ds = PretrainDataset(sample_index, "train", seed=5)
-        return make_loader(ds, tokens_per_batch=1024, num_workers=workers, bucket_size=8, pin_memory=False, **kw)
+        ds = PretrainDataset(sample_index, "train", seed=5, **ds_kw)
+        return make_loader(ds, tokens_per_batch=1024, num_workers=workers, bucket_size=bucket, pin_memory=False, **kw)
 
     full = list(loader(track=True))
     w = max(1, workers)
@@ -228,6 +232,24 @@ def test_cursor_resume_matches_the_stream(sample_index, workers):
 def test_iter_from_skips_whole_games(sample_index):
     ds = PretrainDataset(sample_index, "train", seed=5, seat="all")
     full = [s["kind"] for s in ds]
-    assert all(np.array_equal(a["kind"], b) for a, b in zip(ds.iter_from(8), full[8:]))
-    with pytest.raises(ValueError):
-        next(ds.iter_from(3))
+    for start in (8, 3, 13):  # game boundary, and inside a game (that game is regenerated, its first seats dropped)
+        rest = [s["kind"] for s in ds.iter_from(start)]
+        assert len(rest) == len(full) - start and all(np.array_equal(a, b) for a, b in zip(rest, full[start:]))
+    omni = PretrainDataset(sample_index, "train", seed=5, seat="all", views=("omniscient",))
+    assert omni.samples_per_game == 1
+    full = [s["kind"] for s in omni]
+    assert all(np.array_equal(a["kind"], b) for a, b in zip(omni.iter_from(5), full[5:]))
+
+
+def test_usable_cursors_validates_fields():
+    from roboichi.train.pretrain import Trainer
+
+    tr = object.__new__(Trainer)
+    tr.cfg, tr.train_factory = {"data": {"num_workers": 2}}, None
+    good = [{"w": 0, "n": 2, "offset": 8, "idx": 1, "rng": {"bit_generator": "PCG64"}},
+            {"w": 1, "n": 1, "offset": 0, "idx": 0, "rng": {"bit_generator": "PCG64"}}]
+    tr._cursors_saved = good
+    assert tr._usable_cursors(3) is good and tr._usable_cursors(4) is None
+    for bad in ({"offset": -1}, {"idx": "1"}, {"rng": None}, {"w": 1}):
+        tr._cursors_saved = [{**good[0], **bad}, good[1]]
+        assert tr._usable_cursors(3) is None

@@ -102,17 +102,22 @@ class PretrainDataset(IterableDataset):
 
     @property
     def samples_per_game(self):
-        return 4 if self.seat == "all" else 1
+        """Samples yielded per game: one omniscient sample alone, else one per seat (both views share a sample)."""
+        return 4 if self.seat == "all" and self.views != ("omniscient",) else 1
 
     def __iter__(self):
         return self.iter_from(0)
 
     def iter_from(self, start):
         """This worker's sample stream from sample ``start`` on. Skipped games are never read or tokenized (the
-        per-game RNG is derived from ids, so nothing depends on them); ``start`` must fall on a game boundary."""
-        if start % self.samples_per_game:
-            raise ValueError(f"start {start} is not on a game boundary ({self.samples_per_game} samples per game)")
-        skip_games = start // self.samples_per_game
+        per-game RNG is derived from ids, so nothing depends on them); a ``start`` inside a game regenerates that
+        game and drops its first samples."""
+        if start < 0:
+            raise ValueError("start must be nonnegative")
+        per = self.samples_per_game
+        return islice(self._from_game(start // per), start % per, None)
+
+    def _from_game(self, skip_games):
         worker = get_worker_info()
         worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
         slot = self.rank + self.world_size * worker_id

@@ -275,6 +275,10 @@ def set_rng_state(s):
     random.setstate(s["python"])
 
 
+def _nonneg_int(x):
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
 class Trainer:
     def __init__(self, cfg, run_dir, train_factory=None, val_batches=None, device=None):
         """train_factory(epoch) -> iterator of CPU micro-batches; val_batches: list of CPU batches.
@@ -397,7 +401,12 @@ class Trainer:
             return None
         for k, cur in enumerate(c):
             expect = (skip - k + w - 1) // w if skip > k else 0
-            if (cur["n"] if cur else 0) != expect or (cur and cur["w"] != k):
+            if (cur["n"] if cur else 0) != expect:
+                return None
+            if cur is not None and not (
+                cur.get("w") == k and _nonneg_int(cur.get("offset")) and _nonneg_int(cur.get("idx"))
+                and isinstance(cur.get("rng"), dict) and "bit_generator" in cur["rng"]
+            ):
                 return None
         return c
 
@@ -413,6 +422,7 @@ class Trainer:
             it = self._placeholders(iter(self._default_train_factory(self.epoch, skip=skip % w, cursors=cursors)), skip % w)
             if it is not None:
                 print(f"resume: loader cursors, {skip} batches skipped without reading them", flush=True)
+                self._cursors = list(cursors)
                 return it
             print("resume: loader cursors misaligned; skipping with placeholders", flush=True)
         if self.train_factory is None:
@@ -428,9 +438,9 @@ class Trainer:
     def _micro_batches(self):
         factory = self.train_factory or self._default_train_factory
         while True:
+            self._cursors = [None] * self._n_workers()  # _fast_forward keeps the saved ones if it resumes from them
             it = self._fast_forward(self._skip) if self._skip else iter(factory(self.epoch))
             self.batch_in_epoch, self._skip = self._skip, 0
-            self._cursors = list(self._usable_cursors(self.batch_in_epoch) or [None] * self._n_workers())
             for b in it:
                 self.batch_in_epoch += 1
                 cur = b.pop(CURSOR, None) if isinstance(b, dict) else None
@@ -906,8 +916,8 @@ class Trainer:
             v.load_state_dict(s["scheds"][k])
         self.scaler.load_state_dict(s["scaler"])
         self.step, self.epoch, self.best_val = s["step"], s["epoch"], s["best_val"]
-        self._skip = s["batch_in_epoch"]
-        self._cursors_saved = s.get("loader_cursors")  # absent in older checkpoints: placeholder fast-forward
+        self._skip = self.batch_in_epoch = s["batch_in_epoch"]  # also right if saved again before the next batch
+        self._cursors = self._cursors_saved = s.get("loader_cursors")  # absent in older checkpoints: placeholder fast-forward
         self.best_step = s.get("best_step")
         self.attempts = s.get("attempts", s["step"])  # legacy checkpoints: assume no skipped attempts
         w = s.get("moe_window")  # absent in older checkpoints
