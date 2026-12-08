@@ -134,3 +134,10 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
   - `scripts/train_supervisor.sh` runs long jobs. Daytime (08:00–17:30) uses low priority and 4 threads; the rest uses full resources. Each window is one trainer launch with `max_minutes` up to the boundary, and the trainer checkpoints on timeout. After a crash (the torch.compile CUDA bug, §10.5) it resumes eager until a checkpoint passes the crashed step, then compiles again. Run dir, checkpoint and target come from `pretrain --probe`. Tested in WSL: window handoff, a kill before the first checkpoint, and a kill mid-run.
   - Smoke test on base dense: 43.2M params, about 33k tok/s compiled.
   - Run `base_dense_1ep`: `configs/base.toml` (dense core, LR 2e-3, 65,536 tokens/step, EMA 0.999), `max_steps=61035` (about 4.0B tokens, one epoch), eval every 1000, checkpoint every 500. Expected about 35–40 h.
+  - Resume fix (user: "fix the resume"). Each crash restart replayed every batch of the epoch to reach the checkpoint's position: about 30 min at step 17.5k, growing linearly with the step. There are now three resume paths, tried in this order:
+    1. **Per-worker loader cursors**, saved in the checkpoint as `loader_cursors`. Each worker restarts from its window's sample offset (`PretrainDataset.iter_from` skips whole games without reading them) with the bucket-shuffle RNG state restored. This takes seconds.
+    2. **Placeholders**, for checkpoints without cursors. Workers still form the skipped batches but yield a tiny placeholder instead of collating and transferring them, about 1.7× faster than a full replay.
+    3. **Full replay**, as before.
+
+    Each path checks alignment and falls back to the next. Tests check that the stream after resume is identical to the uninterrupted one. Results are in `tuning_results.md` §10.6.
+  - Also fixed: the supervisor crashed at launch under `set -u` when `NO_DAY` was unset. The live run had started before that commit, so it was not affected until the relaunch.

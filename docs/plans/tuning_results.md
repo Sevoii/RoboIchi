@@ -603,3 +603,15 @@ The dense runs in §10.4–10.5 used a degenerate MoE (one expert, top-1 softmax
 - **No warning in telemetry:** the GPU was at 76 °C and 154–166 W, with memory at 9.5–10.9 GB of 12 GB, in the samples before each crash. Windows logged no display-driver, dxgkrnl or WHEA events.
 - **Conclusion:** the crash is a nondeterministic GPU or driver fault under sustained compiled load. It happens about once every 3,000 compiled steps (about 1.5 h). It is not a codegen bug tied to one input shape, so padding or bucketing shapes would not fix it. Eager mode has not crashed yet, but it has only run for a few hours. The supervisor's eager fallback handles it, at a cost of about 45 min per crash.
 - **Possible next steps:** run a repro with `CUDA_LAUNCH_BLOCKING=1` and `compute-sanitizer` to find the faulting kernel; test a newer Windows or WSL NVIDIA driver; check whether a modest power or clock cap stops it.
+
+#### Fast resume (2026-12-08)
+
+The data stream is deterministic per (seed, epoch, workers). The DataLoader takes batches round-robin from the workers, so global batch k comes from worker k mod W. Each worker reads its game shard slice, forms windows of 128 samples, splits each window into token-budget batches and shuffles them with its own RNG. Resuming used to re-tokenize and collate every batch up to the checkpoint's `batch_in_epoch`. That took about 30 min at step 17.5k and grows linearly.
+
+- **Loader cursors (normal path).** Each train batch carries its worker's cursor: the window's sample offset, the RNG state before the window's shuffle, the batch index within the window, and the number of batches yielded. The trainer keeps the cursor of the last batch it consumed from each worker, so prefetched batches do not count, and saves them as `loader_cursors`. On resume, each worker restarts with `PretrainDataset.iter_from(offset)`. This skips whole shards and games without reading them, restores the RNG and rebuilds only the current window. `skip mod W` leading placeholders restore the round-robin turn. The trainer checks each cursor's count against `batch_in_epoch` and the worker count before using it.
+- **Placeholders (checkpoints without cursors).** Workers form the skipped batches but yield `{"_skipped_batch": True}` instead of collated tensors. This is 97 batches/s on the real stream versus about 57 for a full replay, and the 40 batches after a 20,000-batch skip match the replay exactly. The trainer verifies the count and falls back to a full replay if anything is off.
+- **Checks:**
+  - unit tests compare the resumed stream with the uninterrupted one for 0, 2 and 3 workers and several skip offsets;
+  - a CPU end-to-end run (proxy model, real data, 4 workers) checkpointed at batch 131 with cursors [33, 33, 33, 32], resumed with "131 batches skipped without reading them", and the next 14 windows were identical;
+  - the full test suite passes: 321 passed, 25 skipped.
+- **Live run.** `base_dense_1ep` was moved onto this code at its step-18,000 restart. Its checkpoint had no cursors, so that resume used placeholders: 103,233 batches. Checkpoints from then on carry cursors.
