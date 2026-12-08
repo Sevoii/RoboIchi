@@ -137,3 +137,62 @@ def test_collate_decisions_padding_critic_and_budget(sample_index):
         cost = bucket["kind"].numel() + bucket["omniscient"]["kind"].numel()
         assert cost <= 4096 or len(bucket["kind"]) == 1
     assert count_sequences == 4 * len(list(PretrainDataset(sample_index, "train", seat=0)))
+
+
+def _keys(batch):
+    return {k: v.clone() for k, v in batch.items() if isinstance(v, torch.Tensor)}
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_skip_placeholders_keep_the_stream(sample_index, workers):
+    """Resume fast-forward: the first `skip` items are placeholders and everything after is the unskipped stream."""
+    from roboichi.data.pretrain import is_skipped
+
+    def loader(skip):
+        ds = PretrainDataset(sample_index, "train", seed=3)
+        return make_loader(ds, tokens_per_batch=2048, num_workers=workers, bucket_size=8, pin_memory=False, skip=skip)
+
+    full = [_keys(b) for b in loader(0)]
+    assert len(full) > 6
+    for skip in (1, 3, 5):
+        items = list(loader(skip))
+        assert all(is_skipped(b) for b in items[:skip]) and not any(is_skipped(b) for b in items[skip:])
+        rest = [_keys(b) for b in items[skip:]]
+        assert len(rest) == len(full) - skip
+        for a, b in zip(rest, full[skip:]):
+            assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_skip_past_round_robin_is_detectable(sample_index):
+    """With a worker running dry, placeholders can land after `skip`: the trainer checks for exactly this."""
+    from roboichi.data.pretrain import is_skipped
+    ds = PretrainDataset(sample_index, "train", seed=3)
+    n = len(list(make_loader(ds, tokens_per_batch=2048, num_workers=2, bucket_size=8, pin_memory=False)))
+    items = list(make_loader(ds, tokens_per_batch=2048, num_workers=2, bucket_size=8, pin_memory=False, skip=n))
+    assert len(items) == n and all(is_skipped(b) for b in items)
+
+
+def test_trainer_fast_forward_uses_placeholders_and_falls_back():
+    from roboichi.data.pretrain import SKIPPED
+    from roboichi.train.pretrain import Trainer
+    stream = [{"i": i} for i in range(10)]
+    calls = []
+
+    def factory(epoch, skip=0, misalign=False):
+        calls.append(skip)
+        if skip and not misalign:
+            return [{SKIPPED: True}] * skip + stream[skip:]
+        if skip:  # a placeholder after the skipped range: round-robin broke
+            return [{SKIPPED: True}] * (skip - 1) + [stream[skip - 1], {SKIPPED: True}] + stream[skip + 1:]
+        return list(stream)
+
+    tr = object.__new__(Trainer)
+    tr.train_factory, tr.epoch = None, 0
+    tr._default_train_factory = factory
+    assert list(tr._fast_forward(4)) == stream[4:] and calls == [4]
+    calls.clear()
+    tr._default_train_factory = lambda epoch, skip=0: factory(epoch, skip, misalign=True)
+    assert list(tr._fast_forward(4)) == stream[4:] and calls == [4, 0]
+    calls.clear()
+    tr._default_train_factory = factory
+    assert list(tr._fast_forward(10)) == [] and calls == [10]

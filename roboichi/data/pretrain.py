@@ -197,12 +197,25 @@ def _batch_lengths(sample, multiple):
     return primary, critic
 
 
+SKIPPED = "_skipped_batch"
+
+
+def is_skipped(batch):
+    """True for the placeholder a resumed loader yields in place of a batch it skips (see make_loader ``skip``)."""
+    return isinstance(batch, dict) and batch.get(SKIPPED, False)
+
+
+def _collate_or_skip(item, pad_to_multiple):
+    return item if is_skipped(item) else collate_pretrain(item, pad_to_multiple)
+
+
 @dataclass
 class _BucketedBatches(IterableDataset):
     dataset: PretrainDataset
     budget: int
     multiple: int
     window: int
+    skip: int = 0  # global batch count to skip: this worker replaces its share of them with a placeholder
 
     def __iter__(self):
         source = iter(self.dataset)
@@ -210,6 +223,13 @@ class _BucketedBatches(IterableDataset):
         ds = self.dataset
         rng = np.random.default_rng([ds.seed, ds.epoch if ds.train else 0, ds.rank,
                                      worker.id if worker else 0, 2])
+        # The DataLoader takes batches round-robin from its workers, so global batch k comes from worker
+        # k % workers while all of them are live. The skipped batches are still formed (their sizes drive the
+        # bucketing and the RNG), only collation and the transfer to the main process are saved. The consumer
+        # checks the alignment (Trainer._micro_batches), since a worker running dry inside the skipped range
+        # would break the round-robin assumption.
+        wid, workers = (worker.id, worker.num_workers) if worker else (0, 1)
+        pending = (self.skip - wid + workers - 1) // workers if self.skip > wid else 0
         while window := list(islice(source, self.window)):
             batches = []
             order = sorted((_batch_lengths(sample, self.multiple), i) for i, sample in enumerate(window))
@@ -227,20 +247,29 @@ class _BucketedBatches(IterableDataset):
                 batches.append(batch)
             if ds.train:  # length-sorted within the window; do not yield them length-monotone
                 rng.shuffle(batches)
-            yield from batches
+            for b in batches:
+                if pending:
+                    pending -= 1
+                    yield {SKIPPED: True}
+                else:
+                    yield b
 
 
 def make_loader(dataset, tokens_per_batch=32768, num_workers=0, pad_to_multiple=64,
-                bucket_size=128, pin_memory=True, worker_init_fn=None):
+                bucket_size=128, pin_memory=True, worker_init_fn=None, skip=0):
     """Batch by padded token count, including the critic if present.
 
     A single sequence larger than the budget is emitted alone. The bucket
     window bounds sequence buffering independently of the game shuffle.
+    ``skip`` (resume): the first ``skip`` items are cheap placeholders (``is_skipped``) instead of
+    collated batches; every later item is identical to the unskipped stream.
     """
     if min(tokens_per_batch, pad_to_multiple, bucket_size) < 1 or num_workers < 0:
         raise ValueError("Invalid batch budget, padding, bucket size, or worker count")
-    buckets = _BucketedBatches(dataset, tokens_per_batch, pad_to_multiple, bucket_size)
+    if skip < 0:
+        raise ValueError("skip must be nonnegative")
+    buckets = _BucketedBatches(dataset, tokens_per_batch, pad_to_multiple, bucket_size, skip)
     return DataLoader(buckets, batch_size=None, num_workers=num_workers,
-                      collate_fn=partial(collate_pretrain, pad_to_multiple=pad_to_multiple),
+                      collate_fn=partial(_collate_or_skip, pad_to_multiple=pad_to_multiple),
                       pin_memory=pin_memory, persistent_workers=num_workers > 0,
                       prefetch_factor=1 if num_workers else None, worker_init_fn=worker_init_fn)

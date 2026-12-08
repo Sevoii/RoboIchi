@@ -21,7 +21,7 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +29,7 @@ import torch
 
 from roboichi.data.index import DATA_ROOT
 from roboichi.train import ckpt as ckptio
-from roboichi.data.pretrain import PretrainDataset, make_loader
+from roboichi.data.pretrain import PretrainDataset, is_skipped, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.train.moe_spec import SpecCounts
@@ -355,13 +355,13 @@ class Trainer:
             self._index_id = {"path": str(path), "sha256": h.hexdigest()}
         return self._index_id
 
-    def _default_train_factory(self, epoch):
+    def _default_train_factory(self, epoch, skip=0):
         d = self.cfg["data"]
         ds = PretrainDataset(self._index_path(), d["train_split"], seat=d["seat"], suit_perm=d["suit_perm"],
                              history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
                              epoch=epoch)
         loader = make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
-                             pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn)
+                             pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn, skip=skip)
         # Dedicated generator: creating the iterator must not consume (or depend on) the global torch RNG.
         loader.generator = torch.Generator().manual_seed(self.cfg["train"]["seed"] * 1_000_003 + epoch)
         return iter(loader)
@@ -376,12 +376,26 @@ class Trainer:
             self._val = list(islice(iter(loader), d["eval_batches"]))
         return self._val
 
+    def _fast_forward(self, skip):
+        """Iterator positioned after ``skip`` batches of the current epoch (resume). The default loader replaces the
+        skipped batches with cheap placeholders (no collation or worker transfer); if they do not line up exactly
+        (a worker ran dry inside the skipped range), fall back to replaying the full batches."""
+        if self.train_factory is None and skip:
+            it = iter(self._default_train_factory(self.epoch, skip=skip))
+            got = [is_skipped(next(it)) for _ in range(skip)]
+            first = next(it, None)
+            if all(got) and (first is None or not is_skipped(first)):
+                return it if first is None else chain([first], it)
+            print(f"resume fast-forward misaligned ({sum(got)}/{skip} placeholders); replaying full batches", flush=True)
+        it = iter((self.train_factory or self._default_train_factory)(self.epoch))
+        for _ in range(skip):  # deterministic stream: replay
+            next(it)
+        return it
+
     def _micro_batches(self):
         factory = self.train_factory or self._default_train_factory
         while True:
-            it = iter(factory(self.epoch))
-            for _ in range(self._skip):  # resume: fast-forward within the epoch (deterministic stream)
-                next(it)
+            it = self._fast_forward(self._skip) if self._skip else iter(factory(self.epoch))
             self.batch_in_epoch, self._skip = self._skip, 0
             for b in it:
                 self.batch_in_epoch += 1
