@@ -23,7 +23,7 @@ EXTRA=("$@")
 DAY_START=${DAY_START:-0800}; DAY_END=${DAY_END:-1730}
 [[ $DAY_START =~ ^[0-2][0-9][0-5][0-9]$ && $DAY_END =~ ^[0-2][0-9][0-5][0-9]$ && $DAY_START < $DAY_END ]] \
   || { echo "DAY_START/DAY_END must be HHMM with DAY_START < DAY_END"; exit 2; }
-EAGER_MIN=${EAGER_MIN:-60}; MAX_FAILS=${MAX_FAILS:-4}
+EAGER_MIN=${EAGER_MIN:-60}; MAX_FAILS=${MAX_FAILS:-4}; NO_DAY=${NO_DAY:-0}
 . .venv/bin/activate
 TR=(python -u -m roboichi.train.pretrain --name "$NAME" "${EXTRA[@]}")
 
