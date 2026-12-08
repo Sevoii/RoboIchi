@@ -115,7 +115,15 @@ class PretrainDataset(IterableDataset):
         if start < 0:
             raise ValueError("start must be nonnegative")
         per = self.samples_per_game
-        return islice(self._from_game(start // per), start % per, None)
+        games, drop = self._from_game(start // per), start % per
+        try:  # a generator itself, so close() still closes the open shard
+            for sample in games:
+                if drop:
+                    drop -= 1
+                    continue
+                yield sample
+        finally:
+            games.close()
 
     def _from_game(self, skip_games):
         worker = get_worker_info()
