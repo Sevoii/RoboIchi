@@ -57,13 +57,16 @@ class MahjongModel(nn.Module):
         out["kan_select"] = out["kan_select"].float().masked_fill(~legal_tiles, NEG)
         if next_token:
             out["next"] = self.heads.next_token(h)
-        out.update(experts=experts, **aux)
+        if experts is not None:  # dense core: no routing outputs at all
+            out.update(experts=experts, **aux)
         return out
 
     def count_params(self):
         """(total, active per token): active = everything except the routed experts that a token skips."""
         c = self.cfg
         total = sum(p.numel() for p in self.parameters())
+        if not c.moe:
+            return total, total
         f = self.backbone.core[0].ffn
         per_expert = (f.experts_up.numel() + f.experts_down.numel()) // c.n_experts
         inactive = c.n_core * (c.n_experts - c.moe_top_k) * per_expert

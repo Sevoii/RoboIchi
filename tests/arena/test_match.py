@@ -456,3 +456,15 @@ def test_logit_bias_space_export_loads_in_arena(tmp_path):
     assert fa and all(f.bias_space == "logit" and f.route_bias.abs().sum() > 0 for f in fa)
     old = json.loads(json.dumps(cfg)); del old["model"]["moe_bias_space"]  # artifacts from before the option
     assert model_config_from_json(old).moe_bias_space == "score"
+
+
+def test_dense_core_export_loads_in_arena(tmp_path):
+    cfg = {"model": {"preset": "tiny", "n_prelude": 1, "n_core": 1, "n_coda": 1, "n_loops": 2, "core_ffn": "dense"},
+           "data": {"max_len": 2048}}
+    model = MahjongModel(model_config_from_json(cfg))
+    ckptio.export_model(tmp_path / "best_1", model.state_dict(), 1, cfg)
+    ag = ModelAgent(tmp_path / "best_1", device="cpu", amp=None)
+    assert ag.mcfg.core_ffn == "dense" and not ag.mcfg.moe
+    assert not any(hasattr(f, "route_bias") for f in ag.model.modules())
+    old = json.loads(json.dumps(cfg)); del old["model"]["core_ffn"]  # artifacts from before the option
+    assert model_config_from_json(old).core_ffn == "moe"

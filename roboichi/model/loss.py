@@ -159,7 +159,8 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
     terms["shanten"] = F.cross_entropy(out["shanten"].float(), sh, reduction="sum") / cl("shanten")
     terms["outcome"] = F.cross_entropy(out["outcome"].float(), batch["aux_outcome"].long(), reduction="sum") / cl("outcome")
     ntok = batch["attention_mask"].sum()  # device scalar: no host sync
-    terms["lb"], terms["z"] = out["lb"] * ntok / cl("tokens"), out["z"] * ntok / cl("tokens")
+    if "lb" in out:  # absent with a dense core
+        terms["lb"], terms["z"] = out["lb"] * ntok / cl("tokens"), out["z"] * ntok / cl("tokens")
 
     total = pol_train + sum(getattr(cfg, f"w_{k}") * terms[k] for k in
                                   ("next_kind", "next_actor", "next_tile", "tenpai", "waits", "shanten", "outcome",

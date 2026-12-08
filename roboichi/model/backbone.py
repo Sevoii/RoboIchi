@@ -365,7 +365,7 @@ class Backbone(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.prelude = nn.ModuleList(Block(cfg, False) for _ in range(cfg.n_prelude))
-        self.core = nn.ModuleList(Block(cfg, True) for _ in range(cfg.n_core))
+        self.core = nn.ModuleList(Block(cfg, cfg.core_ffn == "moe") for _ in range(cfg.n_core))
         self.coda = nn.ModuleList(Block(cfg, False) for _ in range(cfg.n_coda))
         self.loop_embed = nn.Embedding(cfg.n_loops, cfg.d_model)
         nn.init.normal_(self.loop_embed.weight, std=0.02)
@@ -380,12 +380,23 @@ class Backbone(nn.Module):
         """x [B, L, d]; valid bool [B, L] (for aux statistics); forced_ids long [n_core, B, L] ([n_core, B, L, k] for moe_top_k = k > 1) or None.
 
         Returns hidden [B, L, d], expert ids [n_core, B, L(, k)], aux {"lb", "z", "usage" [n_core, E]}.
+        With ``core_ffn == "dense"``: (hidden, None, {}) and ``forced_ids`` must be None.
         """
         cfg = self.cfg
+        if not cfg.moe and forced_ids is not None:
+            raise ValueError("forced expert ids are not supported with core_ffn='dense'")
         cos, sin = rope_tables(x.shape[1], cfg.d_model // cfg.n_heads, cfg.rope_base, x.device)
         cos, sin = cos[None, None], sin[None, None]
         for blk in self.prelude:
             x = self._run(blk, x, cos, sin)
+        if not cfg.moe:
+            for loop in range(cfg.n_loops):
+                x = x + self.loop_embed.weight[loop]
+                for blk in self.core:
+                    x = self._run(blk, x, cos, sin)
+            for blk in self.coda:
+                x = self._run(blk, x, cos, sin)
+            return self.norm(x), None, {}
         ids = [None if forced_ids is None else forced_ids[j] for j in range(cfg.n_core)]
         for blk in self.core:
             blk.ffn._cache = None

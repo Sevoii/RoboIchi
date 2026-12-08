@@ -2,6 +2,7 @@ name = "proxy"
 
 [model]
 preset = "proxy"
+core_ffn = "dense"           # plain SwiGLU looped core; the moe_* / n_experts keys below only apply with core_ffn = "moe"
 moe_gate = "sigmoid_norm"   # gate_b (main architecture, 2026-12-07; docs/plans/tuning_results.md §6-9)
 moe_top_k = 4
 n_experts = 32

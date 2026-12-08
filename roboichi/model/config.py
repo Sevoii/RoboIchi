@@ -28,6 +28,8 @@ class ModelConfig:
     n_shanten_classes: int = 10  # shanten -1..8 (clamped), shifted by +1
     n_outcome_classes: int = 10
     grad_checkpoint: bool = False
+    core_ffn: str = "moe"       # looped-core FFN: "moe" (shared + routed experts) | "dense" (plain full-width SwiGLU like the prelude/coda;
+    #                             every moe_* / n_experts option is then unused)
     moe_balance: str = "loss"   # "loss": Switch balance loss; "bias": aux-loss-free per-expert selection bias
     moe_gate: str = "softmax"   # "softmax": prob of chosen expert(s); "sigmoid": s_i = sigmoid(logit_i);
     #                             "sigmoid_norm": sigmoid scores renormalised over the chosen top-k (needs moe_top_k >= 2)
@@ -42,6 +44,8 @@ class ModelConfig:
     omniscient: bool = False    # model consumes `hands4` (critic-side input); player view ignores it
 
     def __post_init__(self):
+        if self.core_ffn not in ("moe", "dense"):
+            raise ValueError(f"core_ffn must be 'moe' or 'dense', got {self.core_ffn!r}")
         if self.moe_balance not in ("loss", "bias"):
             raise ValueError(f"moe_balance must be 'loss' or 'bias', got {self.moe_balance!r}")
         if self.moe_bias_space not in ("score", "logit"):
@@ -75,6 +79,10 @@ class ModelConfig:
             raise ValueError("d_model % n_heads and n_heads % n_kv_heads must be 0")
         if (self.d_model // self.n_heads) % 2:
             raise ValueError("head dim must be even for RoPE")
+
+    @property
+    def moe(self):
+        return self.core_ffn == "moe"
 
     @property
     def expert_hidden(self):

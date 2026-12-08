@@ -295,6 +295,7 @@ class Trainer:
         self.lcfg = LossConfig(**cfg["loss"])
         if cfg["moe"]["balance"] == "bias":
             self.lcfg.w_lb = 0.0  # the bias replaces the Switch loss; z-loss stays
+        self.moe = self.mcfg.moe  # False: dense core (core_ffn="dense") -> no routing, balance, revival or MoE statistics
         self._win = None  # pending revival/warning window: [valid tokens [n_core], assignments [n_core, E]]
         self.opts = build_optimizers(self.model, o, cfg["moe"])
         self._init_ema()
@@ -495,7 +496,7 @@ class Trainer:
         acc, padded = {}, sum(b["attention_mask"].numel() for b in window)
         mo = self.cfg["moe"]
         jit = mo["jitter_eps"] if self.step < mo["jitter_steps"] else 0.0
-        cores = [blk.ffn for blk in self.model.backbone.core]
+        cores = [blk.ffn for blk in self.model.backbone.core] if self.moe else []
         for f in cores:
             f.jitter = jit
         mc = None  # window sums of the routing statistics: valid_n, assign, psum, ent_sum, rows
@@ -505,8 +506,9 @@ class Trainer:
                 out = self.fwd(b)
                 loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl, denoms)
             self.scaler.scale(loss).backward()
-            part = [out[k].detach().float() for k in MOE_KEYS]
-            mc = part if mc is None else [m + p for m, p in zip(mc, part)]
+            if self.moe:
+                part = [out[k].detach().float() for k in MOE_KEYS]
+                mc = part if mc is None else [m + p for m, p in zip(mc, part)]
             terms["total"] = loss.detach()
             for k, v in terms.items():  # stays on device; fetched once per optimizer step
                 acc[k] = acc[k] + v if k in acc else v
@@ -515,22 +517,24 @@ class Trainer:
         gn_t = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["optim"]["grad_clip"])
         keys = list(acc)  # one host transfer: loss terms, grad norm and the routing statistics
         flat = torch.cat([torch.stack([acc[k].float() for k in keys]), torch.as_tensor(gn_t, device=self.device).float().reshape(1),
-                          *[m.reshape(-1) for m in mc]]).tolist()
+                          *[m.reshape(-1) for m in (mc or [])]]).tolist()
         acc = dict(zip(keys, flat[:len(keys)]))
         gn = flat[len(keys)]
-        shapes, off, mcpu = [m.shape for m in mc], len(keys) + 1, []
+        shapes, off, mcpu = [m.shape for m in (mc or [])], len(keys) + 1, []
         for sh_ in shapes:
             n_ = int(np.prod(sh_))
             mcpu.append(torch.tensor(flat[off:off + n_]).reshape(sh_))
             off += n_
-        valid_n, assign, psum, ent_sum, rows = mcpu
+        frozen, sm = [], None
+        if self.moe:
+            valid_n, assign, psum, ent_sum, rows = mcpu
+            sm = moe_summary(valid_n, assign, psum, ent_sum)
         frozen = []  # an expert that got no rows all window must not be touched by the optimizers: snapshot its slice
         for f, row in zip(cores, rows):  # (stacked expert params carry it as an all-zero gradient slice)
             for e in torch.nonzero(row == 0).flatten().tolist():
                 for p in (f.experts_up, f.experts_down):
                     sts = [st for opt in self.opts.values() if (st := opt.state.get(p)) is not None and "momentum_buffer" in st]
                     frozen.append((p, e, p[e].detach().clone(), [(st, st["momentum_buffer"][e].clone()) for st in sts]))
-        sm = moe_summary(valid_n, assign, psum, ent_sum)
         scale_before = self.scaler.get_scale() if self.scaler.is_enabled() else None
         ok = math.isfinite(gn)
         if ok:
@@ -553,11 +557,12 @@ class Trainer:
                 s_.step()
             self.step += 1
             self.ema_update()
-            if mo["balance"] == "bias":  # selection-bias update from this window's loads
+            if self.moe and mo["balance"] == "bias":  # selection-bias update from this window's loads
                 for f, load in zip(cores, sm["share"]):
                     f.update_bias(load, mo["bias_update"])
-            w = self._win
-            self._win = [m.clone() for m in (valid_n, assign)] if w is None else [a_ + b_ for a_, b_ in zip(w, (valid_n, assign))]
+            if self.moe:
+                w = self._win
+                self._win = [m.clone() for m in (valid_n, assign)] if w is None else [a_ + b_ for a_, b_ in zip(w, (valid_n, assign))]
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         dt = time.time() - t0
@@ -566,10 +571,11 @@ class Trainer:
                "grad_norm": gn, "lr_adamw": self.opts["adamw"].param_groups[0]["lr"],
                "tokens": tokens, "tokens_per_s": tokens / dt, "padded_tokens_per_s": padded / dt, "step_s": dt,
                "microbatches": len(window)}
-        rec["moe/share"] = sm["share"].round(decimals=4).tolist()
-        rec["moe/ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
-        rec["moe/ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
-        rec["moe/min_share"], rec["moe/max_share"] = float(sm["share"].min()), float(sm["share"].max())
+        if self.moe:
+            rec["moe/share"] = sm["share"].round(decimals=4).tolist()
+            rec["moe/ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
+            rec["moe/ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
+            rec["moe/min_share"], rec["moe/max_share"] = float(sm["share"].min()), float(sm["share"].max())
         if self.device.type == "cuda":
             rec["mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
         return rec
@@ -623,7 +629,7 @@ class Trainer:
         S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0, "kan_forced": 0,
              "wt_n": np.zeros(3), "wt_c": np.zeros(3), "bit_n": np.zeros(n_cls), "bit_c": np.zeros(n_cls)}
         terms_sum, nb, mc = {}, 0, None
-        spec = SpecCounts(self.mcfg.n_core, self.mcfg.n_experts, self.device)
+        spec = SpecCounts(self.mcfg.n_core, self.mcfg.n_experts, self.device) if self.moe else None
         for cpu in self.val_batches():
             b = to_device(cpu, self.device)
             with self._autocast():
@@ -648,9 +654,10 @@ class Trainer:
                 S["bit_n"][i] += int(m.sum()); S["bit_c"][i] += float(ok[m].sum())
             for k, v in terms.items():
                 terms_sum[k] = terms_sum.get(k, 0.0) + float(v)
-            part = [out[k].float().cpu() for k in MOE_KEYS[:4]]
-            spec.add(out, b)
-            mc = part if mc is None else [m + p for m, p in zip(mc, part)]
+            if self.moe:
+                part = [out[k].float().cpu() for k in MOE_KEYS[:4]]
+                spec.add(out, b)
+                mc = part if mc is None else [m + p for m, p in zip(mc, part)]
             nb += 1
         div = lambda a, b: float(a / b) if b else None  # noqa: E731
         names = ["forced", "all_last", "call", "riichi", "push_fold", "near_tenpai", "extra"]
@@ -753,6 +760,11 @@ class Trainer:
         m = dict(saved["model"])
         m["moe_balance"] = saved.get("moe", {}).get("balance", "loss")
         old = preset(m.pop("preset"), **m)
+        if old.core_ffn != self.mcfg.core_ffn:  # absent in older checkpoints -> "moe" (dataclass default)
+            raise ValueError(f"cannot resume: core_ffn changed: saved {old.core_ffn!r} != current {self.mcfg.core_ffn!r} "
+                             "(different parameters and optimizer state)")
+        if not self.mcfg.moe:
+            return  # dense core: every routing option is irrelevant
         bad = [f"{k}: saved {getattr(old, k)!r} != current {getattr(self.mcfg, k)!r}"
                for k in self.ROUTING_KEYS if getattr(old, k) != getattr(self.mcfg, k)]
         if self.effective_bias_space(old) != self.effective_bias_space(self.mcfg):
@@ -788,6 +800,8 @@ class Trainer:
                 if old != new:
                     diff.append(f"{sec}: saved {saved.get(sec, {})!r} != current {self.cfg[sec]!r}")
                 continue
+            if sec == "moe" and not self.moe:
+                continue  # dense core: balance / revival / jitter settings do nothing
             for k in keys:
                 if sec == "train" and k in self.EMA_ONLY_KEYS and not (
                         saved.get("train", {}).get("ema_decay", 0) or self.cfg["train"]["ema_decay"]):
@@ -910,7 +924,7 @@ class Trainer:
                 continue
             if self.step % t["log_every"] == 0 or self.step == 1:
                 win, self._win = self._win, None
-                if win is not None:  # share over the whole window = total assignments / total valid tokens
+                if win is not None and self.moe:  # share over the whole window = total assignments / total valid tokens
                     win = win[1] / win[0].clamp(min=1)[:, None]
                     self.warn_shares(win, f"train step {self.step}")
                     if self.cfg["moe"]["revive_below"] > 0 and self.step > self.cfg["optim"]["warmup_steps"]:
