@@ -29,7 +29,7 @@ import torch
 
 from roboichi.data.index import DATA_ROOT
 from roboichi.train import ckpt as ckptio
-from roboichi.data.pretrain import PretrainDataset, is_skipped, make_loader
+from roboichi.data.pretrain import CURSOR, PretrainDataset, is_skipped, make_loader
 from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.train.moe_spec import SpecCounts
@@ -313,6 +313,7 @@ class Trainer:
         self.best_step = None  # step of the model in the best export
         self.best_weights = "raw"  # which weights the best export holds: "raw" | "ema"
         self._skip = 0
+        self._cursors = self._cursors_saved = None  # per-worker loader positions (see _fast_forward)
         self._index_id = None
         self.train_factory = train_factory
         self._val = val_batches
@@ -355,13 +356,14 @@ class Trainer:
             self._index_id = {"path": str(path), "sha256": h.hexdigest()}
         return self._index_id
 
-    def _default_train_factory(self, epoch, skip=0):
+    def _default_train_factory(self, epoch, skip=0, cursors=None):
         d = self.cfg["data"]
         ds = PretrainDataset(self._index_path(), d["train_split"], seat=d["seat"], suit_perm=d["suit_perm"],
                              history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
                              epoch=epoch)
         loader = make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
-                             pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn, skip=skip)
+                             pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn, skip=skip,
+                             cursors=cursors, track=True)
         # Dedicated generator: creating the iterator must not consume (or depend on) the global torch RNG.
         loader.generator = torch.Generator().manual_seed(self.cfg["train"]["seed"] * 1_000_003 + epoch)
         return iter(loader)
@@ -376,17 +378,48 @@ class Trainer:
             self._val = list(islice(iter(loader), d["eval_batches"]))
         return self._val
 
+    def _n_workers(self):
+        return max(1, int(self.cfg["data"]["num_workers"]))
+
+    def _placeholders(self, it, n):
+        """Consume ``n`` leading placeholders; the iterator back (with the first real batch put back), or None if
+        the stream does not line up (a worker ran dry inside the skipped range)."""
+        got = [is_skipped(next(it, None)) for _ in range(n)]
+        first = next(it, None)
+        if all(got) and (first is None or not is_skipped(first)):
+            return it if first is None else chain([first], it)
+        return None
+
+    def _usable_cursors(self, skip):
+        """Saved loader cursors that exactly describe ``skip`` consumed batches of this epoch, else None."""
+        c, w = self._cursors_saved, self._n_workers()
+        if not c or len(c) != w or self.train_factory is not None:
+            return None
+        for k, cur in enumerate(c):
+            expect = (skip - k + w - 1) // w if skip > k else 0
+            if (cur["n"] if cur else 0) != expect or (cur and cur["w"] != k):
+                return None
+        return c
+
     def _fast_forward(self, skip):
-        """Iterator positioned after ``skip`` batches of the current epoch (resume). The default loader replaces the
-        skipped batches with cheap placeholders (no collation or worker transfer); if they do not line up exactly
-        (a worker ran dry inside the skipped range), fall back to replaying the full batches."""
-        if self.train_factory is None and skip:
-            it = iter(self._default_train_factory(self.epoch, skip=skip))
-            got = [is_skipped(next(it)) for _ in range(skip)]
-            first = next(it, None)
-            if all(got) and (first is None or not is_skipped(first)):
-                return it if first is None else chain([first], it)
-            print(f"resume fast-forward misaligned ({sum(got)}/{skip} placeholders); replaying full batches", flush=True)
+        """Iterator positioned after ``skip`` batches of the current epoch (resume), fastest path first:
+        1. saved per-worker cursors: each worker restarts after its last consumed batch, reading only that window
+           (seconds); ``skip % workers`` leading placeholders restore whose turn it is;
+        2. placeholders: the skipped batches are still formed but not collated or sent (checkpoints without cursors);
+        3. full replay (a misaligned stream, or an injected train_factory)."""
+        w = self._n_workers()
+        cursors = self._usable_cursors(skip)
+        if cursors is not None:
+            it = self._placeholders(iter(self._default_train_factory(self.epoch, skip=skip % w, cursors=cursors)), skip % w)
+            if it is not None:
+                print(f"resume: loader cursors, {skip} batches skipped without reading them", flush=True)
+                return it
+            print("resume: loader cursors misaligned; skipping with placeholders", flush=True)
+        if self.train_factory is None:
+            it = self._placeholders(iter(self._default_train_factory(self.epoch, skip=skip)), skip)
+            if it is not None:
+                return it
+            print(f"resume: placeholder fast-forward misaligned; replaying {skip} full batches", flush=True)
         it = iter((self.train_factory or self._default_train_factory)(self.epoch))
         for _ in range(skip):  # deterministic stream: replay
             next(it)
@@ -397,11 +430,16 @@ class Trainer:
         while True:
             it = self._fast_forward(self._skip) if self._skip else iter(factory(self.epoch))
             self.batch_in_epoch, self._skip = self._skip, 0
+            self._cursors = list(self._usable_cursors(self.batch_in_epoch) or [None] * self._n_workers())
             for b in it:
                 self.batch_in_epoch += 1
+                cur = b.pop(CURSOR, None) if isinstance(b, dict) else None
+                if cur is not None:
+                    self._cursors[cur["w"]] = cur
                 yield b
             self.epoch += 1
             self.batch_in_epoch = 0
+            self._cursors_saved = None
 
     # ---- EMA ------------------------------------------------------------------------------------------------
     def _init_ema(self):
@@ -712,6 +750,7 @@ class Trainer:
         return {"opt": {k: v.state_dict() for k, v in self.opts.items()},
                 "scheds": {k: v.state_dict() for k, v in self.scheds.items()}, "scaler": self.scaler.state_dict(),
                 "step": self.step, "epoch": self.epoch, "batch_in_epoch": self.batch_in_epoch,
+                "loader_cursors": self._cursors,
                 "best_val": self.best_val, "best_step": self.best_step, "best_weights": self.best_weights, "best_src": self.best_source(), "attempts": self.attempts, "rng": rng_state(), "config": self.cfg,
                 "index": self.index_identity(),
                 **({"ema": dict(zip(self._ema_names, self.ema))} if self.ema is not None else {}),
@@ -868,6 +907,7 @@ class Trainer:
         self.scaler.load_state_dict(s["scaler"])
         self.step, self.epoch, self.best_val = s["step"], s["epoch"], s["best_val"]
         self._skip = s["batch_in_epoch"]
+        self._cursors_saved = s.get("loader_cursors")  # absent in older checkpoints: placeholder fast-forward
         self.best_step = s.get("best_step")
         self.attempts = s.get("attempts", s["step"])  # legacy checkpoints: assume no skipped attempts
         w = s.get("moe_window")  # absent in older checkpoints

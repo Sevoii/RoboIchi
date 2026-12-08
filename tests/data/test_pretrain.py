@@ -187,7 +187,8 @@ def test_trainer_fast_forward_uses_placeholders_and_falls_back():
         return list(stream)
 
     tr = object.__new__(Trainer)
-    tr.train_factory, tr.epoch = None, 0
+    tr.train_factory, tr.epoch, tr._cursors_saved = None, 0, None
+    tr.cfg = {"data": {"num_workers": 2}}
     tr._default_train_factory = factory
     assert list(tr._fast_forward(4)) == stream[4:] and calls == [4]
     calls.clear()
@@ -196,3 +197,37 @@ def test_trainer_fast_forward_uses_placeholders_and_falls_back():
     calls.clear()
     tr._default_train_factory = factory
     assert list(tr._fast_forward(10)) == [] and calls == [10]
+
+
+@pytest.mark.parametrize("workers", [0, 2, 3])
+def test_cursor_resume_matches_the_stream(sample_index, workers):
+    """Resume from per-worker cursors (no skipped game is read) and get exactly the rest of the stream."""
+    from roboichi.data.pretrain import CURSOR, is_skipped
+
+    def loader(**kw):
+        ds = PretrainDataset(sample_index, "train", seed=5)
+        return make_loader(ds, tokens_per_batch=2048, num_workers=workers, bucket_size=8, pin_memory=False, **kw)
+
+    full = list(loader(track=True))
+    w = max(1, workers)
+    assert len(full) > 2 * w + 3
+    for skip in (1, w, w + 1, len(full) - 2):
+        cursors = [None] * w
+        for b in full[:skip]:
+            cursors[b[CURSOR]["w"]] = b[CURSOR]
+        items = list(loader(skip=skip % w, cursors=cursors, track=True))
+        lead = skip % w
+        assert all(is_skipped(b) for b in items[:lead]) and not any(is_skipped(b) for b in items[lead:])
+        rest = items[lead:]
+        assert len(rest) == len(full) - skip
+        for a, b in zip(rest, full[skip:]):
+            assert a[CURSOR] == b[CURSOR]
+            assert all(torch.equal(a[k], b[k]) for k in a if isinstance(a[k], torch.Tensor))
+
+
+def test_iter_from_skips_whole_games(sample_index):
+    ds = PretrainDataset(sample_index, "train", seed=5, seat="all")
+    full = [s["kind"] for s in ds]
+    assert all(np.array_equal(a["kind"], b) for a, b in zip(ds.iter_from(8), full[8:]))
+    with pytest.raises(ValueError):
+        next(ds.iter_from(3))

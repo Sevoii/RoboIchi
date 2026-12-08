@@ -100,7 +100,19 @@ class PretrainDataset(IterableDataset):
             raise ValueError("epoch must be nonnegative")
         self._epoch.fill_(epoch)
 
+    @property
+    def samples_per_game(self):
+        return 4 if self.seat == "all" else 1
+
     def __iter__(self):
+        return self.iter_from(0)
+
+    def iter_from(self, start):
+        """This worker's sample stream from sample ``start`` on. Skipped games are never read or tokenized (the
+        per-game RNG is derived from ids, so nothing depends on them); ``start`` must fall on a game boundary."""
+        if start % self.samples_per_game:
+            raise ValueError(f"start {start} is not on a game boundary ({self.samples_per_game} samples per game)")
+        skip_games = start // self.samples_per_game
         worker = get_worker_info()
         worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
         slot = self.rank + self.world_size * worker_id
@@ -113,6 +125,12 @@ class PretrainDataset(IterableDataset):
             name, rows = self.shards[i]
             rng = np.random.default_rng([self.seed, epoch, int(i), 1])
             games = _shuffled_games(rows, rng, self.shuffle_buffer) if self.train else iter(rows)
+            if skip_games:
+                if skip_games >= len(rows):  # the whole shard (its permutation RNG is per shard: nothing to advance)
+                    skip_games -= len(rows)
+                    continue
+                games = islice(games, skip_games, None)
+                skip_games = 0
             shard = Shard(self.root / name)
             try:
                 for local in games:
@@ -205,8 +223,17 @@ def is_skipped(batch):
     return isinstance(batch, dict) and batch.get(SKIPPED, False)
 
 
+CURSOR = "_cursor"
+
+
 def _collate_or_skip(item, pad_to_multiple):
-    return item if is_skipped(item) else collate_pretrain(item, pad_to_multiple)
+    if is_skipped(item):
+        return item
+    samples, cursor = item
+    out = collate_pretrain(samples, pad_to_multiple)
+    if cursor is not None:
+        out[CURSOR] = cursor
+    return out
 
 
 @dataclass
@@ -216,13 +243,24 @@ class _BucketedBatches(IterableDataset):
     multiple: int
     window: int
     skip: int = 0  # global batch count to skip: this worker replaces its share of them with a placeholder
+    cursors: tuple = None  # per worker: where to resume (the ``_cursor`` of its last consumed batch), or None
+    track: bool = False  # attach a ``_cursor`` to every batch
 
     def __iter__(self):
-        source = iter(self.dataset)
         worker = get_worker_info()
         ds = self.dataset
         rng = np.random.default_rng([ds.seed, ds.epoch if ds.train else 0, ds.rank,
                                      worker.id if worker else 0, 2])
+        # Every batch carries a cursor: (worker, batches yielded so far, sample offset of its window, the shuffle
+        # RNG state before that window, batches of the window yielded so far). Resuming from a cursor rebuilds only
+        # that one window; everything before it is skipped without reading a game.
+        cur = self.cursors[worker.id if worker else 0] if self.cursors else None
+        offset = cur["offset"] if cur else 0
+        count = cur["n"] if cur else 0
+        drop = cur["idx"] if cur else 0
+        if cur:
+            rng.bit_generator.state = cur["rng"]
+        source = ds.iter_from(offset)
         # The DataLoader takes batches round-robin from its workers, so global batch k comes from worker
         # k % workers while all of them are live. The skipped batches are still formed (their sizes drive the
         # bucketing and the RNG), only collation and the transfer to the main process are saved. The consumer
@@ -230,7 +268,12 @@ class _BucketedBatches(IterableDataset):
         # would break the round-robin assumption.
         wid, workers = (worker.id, worker.num_workers) if worker else (0, 1)
         pending = (self.skip - wid + workers - 1) // workers if self.skip > wid else 0
+        if self.cursors is not None:  # extra leading placeholders (round-robin turn), not stand-ins for batches
+            for _ in range(pending):
+                yield {SKIPPED: True}
+            pending = 0
         while window := list(islice(source, self.window)):
+            state = rng.bit_generator.state
             batches = []
             order = sorted((_batch_lengths(sample, self.multiple), i) for i, sample in enumerate(window))
             batch = []
@@ -247,28 +290,37 @@ class _BucketedBatches(IterableDataset):
                 batches.append(batch)
             if ds.train:  # length-sorted within the window; do not yield them length-monotone
                 rng.shuffle(batches)
-            for b in batches:
+            for j, b in enumerate(batches):
+                if j < drop:
+                    continue
+                count += 1
                 if pending:
                     pending -= 1
                     yield {SKIPPED: True}
                 else:
-                    yield b
+                    yield b, ({"w": wid, "n": count, "offset": offset, "rng": state, "idx": j + 1} if self.track else None)
+            offset += len(window)
+            drop = 0
 
 
 def make_loader(dataset, tokens_per_batch=32768, num_workers=0, pad_to_multiple=64,
-                bucket_size=128, pin_memory=True, worker_init_fn=None, skip=0):
+                bucket_size=128, pin_memory=True, worker_init_fn=None, skip=0, cursors=None, track=False):
     """Batch by padded token count, including the critic if present.
 
     A single sequence larger than the budget is emitted alone. The bucket
     window bounds sequence buffering independently of the game shuffle.
     ``skip`` (resume): the first ``skip`` items are cheap placeholders (``is_skipped``) instead of
-    collated batches; every later item is identical to the unskipped stream.
+    collated batches; every later item is identical to the unskipped stream. ``cursors`` (resume): per worker,
+    the ``_cursor`` of the last batch consumed from it; each worker then restarts right after it (``skip`` is
+    then only the leading placeholders that restore the round-robin turn, see Trainer._fast_forward).
+    ``track``: every real batch carries its ``_cursor`` (a small dict; pop it before using the batch).
     """
     if min(tokens_per_batch, pad_to_multiple, bucket_size) < 1 or num_workers < 0:
         raise ValueError("Invalid batch budget, padding, bucket size, or worker count")
     if skip < 0:
         raise ValueError("skip must be nonnegative")
-    buckets = _BucketedBatches(dataset, tokens_per_batch, pad_to_multiple, bucket_size, skip)
+    buckets = _BucketedBatches(dataset, tokens_per_batch, pad_to_multiple, bucket_size, skip,
+                               tuple(cursors) if cursors else None, track)
     return DataLoader(buckets, batch_size=None, num_workers=num_workers,
                       collate_fn=partial(_collate_or_skip, pad_to_multiple=pad_to_multiple),
                       pin_memory=pin_memory, persistent_workers=num_workers > 0,
