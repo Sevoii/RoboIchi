@@ -40,7 +40,9 @@ say() { echo "$(date '+%F %T') $*" | tee -a "$SUP"; }
 window() {  # sets WIN, LEFT (minutes, fractional) and SYS for the current resource window
   local now ds de
   now=$(date +%s); ds=$(date -d "today ${DAY_START:0:2}:${DAY_START:2:2}" +%s); de=$(date -d "today ${DAY_END:0:2}:${DAY_END:2:2}" +%s)
-  if ((now >= ds && now < de)); then
+  if ((NO_DAY)); then
+    WIN=full; end=$((now + 86400)); SYS=(--set system.low_priority=false --set system.torch_threads=8)
+  elif ((now >= ds && now < de)); then
     WIN=day; end=$de; SYS=(--set system.low_priority=true --set system.torch_threads=4)
   else
     WIN=night; end=$ds; ((now >= de)) && end=$(date -d "tomorrow ${DAY_START:0:2}:${DAY_START:2:2}" +%s)
