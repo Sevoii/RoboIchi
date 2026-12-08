@@ -1,65 +1,84 @@
 #!/bin/bash
 # Long-run supervisor for roboichi.train.pretrain (run inside WSL from the repo root).
 #
-#   scripts/train_supervisor.sh NAME [extra trainer args...]
+#   scripts/train_supervisor.sh NAME --config configs/base.toml [--set KEY=VALUE ...]
 #
-# - Day/night resources: 08:00-17:30 local runs with system.low_priority=true, torch_threads=4; the rest of the day
-#   with low_priority=false, torch_threads=8. Each window is one trainer process with max_minutes set to the window
-#   end; the trainer checkpoints on timeout and the next window resumes (system.* and max_minutes are free on resume).
+# - Day/night resources: DAY_START-DAY_END (default 08:00-17:30, same-day window) runs with
+#   system.low_priority=true, torch_threads=4; the rest runs with low_priority=false, torch_threads=8. Each window is
+#   one trainer process with max_minutes set to the time left in the window. The trainer finishes its current step,
+#   evaluates and checkpoints on timeout, so a handoff overruns the boundary by a few minutes. The next window resumes
+#   (system.*, compile and max_minutes are free on resume).
 # - Compile-crash guard: torch.compile has a reproducible, batch-shape-specific CUDA "unknown error" in an inductor
-#   kernel (docs/plans/tuning_results.md §10.5). On a non-zero exit, resume from the last checkpoint in eager mode
-#   (train.compile=false) for EAGER_MIN minutes, which carries the run past the bad batch, then go back to compiled.
-#   Stops after MAX_FAILS consecutive failures that make no checkpoint progress.
-# - Done when the latest checkpoint reaches train.max_steps (read from the run's config.json).
+#   kernel (docs/plans/tuning_results.md §10.5). On a non-zero exit, the next launch is eager (train.compile=false)
+#   and stays eager until a checkpoint lands past the last step the failed launch logged, then goes back to compiled.
+#   Runs that ask for train.compile=false stay eager throughout. Stops after MAX_FAILS consecutive failed launches
+#   that made no checkpoint progress (also covers configuration errors, which fail every time).
+# - Run dir, latest valid checkpoint and the target step come from `pretrain --probe` with the same arguments, so they
+#   match what the trainer itself resolves (runs_dir, name sanitising, damaged/partial checkpoints skipped).
+# - Done when the latest valid checkpoint reaches train.max_steps.
 set -u
-NAME=$1; shift
+NAME=${1:?usage: train_supervisor.sh NAME --config FILE [--set ...]}; shift
 EXTRA=("$@")
+[[ " ${EXTRA[*]} " == *" --config "* ]] || { echo "train_supervisor.sh: pass --config explicitly"; exit 2; }
 DAY_START=${DAY_START:-0800}; DAY_END=${DAY_END:-1730}
+[[ $DAY_START =~ ^[0-2][0-9][0-5][0-9]$ && $DAY_END =~ ^[0-2][0-9][0-5][0-9]$ && $DAY_START < $DAY_END ]] \
+  || { echo "DAY_START/DAY_END must be HHMM with DAY_START < DAY_END"; exit 2; }
 EAGER_MIN=${EAGER_MIN:-60}; MAX_FAILS=${MAX_FAILS:-4}
-RUN=runs/$NAME; LOG=runs/$NAME.log; SUP=runs/$NAME.supervisor.log
 . .venv/bin/activate
-mkdir -p runs
+TR=(python -u -m roboichi.train.pretrain --name "$NAME" "${EXTRA[@]}")
 
+probe() {  # sets RUN STEP MAXS WANT_COMPILE
+  local j
+  j=$("${TR[@]}" --probe 2>/dev/null | tail -1) || return 1
+  read -r RUN STEP MAXS WANT_COMPILE < <(python -c "import json,sys;d=json.loads(sys.argv[1]);print(d['run_dir'],d['step'],d['max_steps'],int(d['compile']))" "$j") || return 1
+}
+probe || { echo "probe failed: $("${TR[@]}" --probe 2>&1 | tail -3)"; exit 2; }
+mkdir -p "$RUN"
+LOG=$RUN.log; SUP=$RUN.supervisor.log
 say() { echo "$(date '+%F %T') $*" | tee -a "$SUP"; }
-last_step() { ls -d "$RUN"/ckpt_* 2>/dev/null | sed -E 's/.*ckpt_0*([0-9]+)_.*/\1/' | sort -n | tail -1; }
-max_steps() { python -c "import json;print(json.load(open('$RUN/config.json'))['train']['max_steps'])"; }
-# minutes until the end of the current resource window, and that window's system settings
-window() {
-  local now h m mins day_s day_e
-  now=$(date +%H%M); h=$((10#${now:0:2})); m=$((10#${now:2:2})); mins=$((h * 60 + m))
-  day_s=$((10#${DAY_START:0:2} * 60 + 10#${DAY_START:2:2})); day_e=$((10#${DAY_END:0:2} * 60 + 10#${DAY_END:2:2}))
-  if ((mins >= day_s && mins < day_e)); then
-    WIN=day; LEFT=$((day_e - mins)); SYS=(--set system.low_priority=true --set system.torch_threads=4)
+
+window() {  # sets WIN, LEFT (minutes, fractional) and SYS for the current resource window
+  local now ds de
+  now=$(date +%s); ds=$(date -d "today ${DAY_START:0:2}:${DAY_START:2:2}" +%s); de=$(date -d "today ${DAY_END:0:2}:${DAY_END:2:2}" +%s)
+  if ((now >= ds && now < de)); then
+    WIN=day; end=$de; SYS=(--set system.low_priority=true --set system.torch_threads=4)
   else
-    WIN=night; LEFT=$(( (day_s - mins + 1440) % 1440 )); SYS=(--set system.low_priority=false --set system.torch_threads=8)
+    WIN=night; end=$ds; ((now >= de)) && end=$(date -d "tomorrow ${DAY_START:0:2}:${DAY_START:2:2}" +%s)
+    SYS=(--set system.low_priority=false --set system.torch_threads=8)
   fi
-  ((LEFT < 5)) && LEFT=5
+  LEFT=$(python -c "print(max(1.0, round(($end - $now) / 60, 1)))")
 }
 
 nvidia-smi --query-gpu=timestamp,utilization.gpu,temperature.gpu,power.draw,clocks.sm,memory.used \
-  --format=csv -l 30 >> "runs/${NAME}_gpu.csv" &
+  --format=csv -l 30 >> "${RUN}_gpu.csv" &
 SMI=$!
 trap 'kill $SMI 2>/dev/null' EXIT
 
-fails=0; eager=0; prev=""
+say "supervising $RUN: target step $MAXS, compile requested=$WANT_COMPILE, args: ${EXTRA[*]}"
+fails=0; eager_until=-1
 while true; do
-  step=$(last_step)
-  if [[ -n "$step" && -f "$RUN/config.json" ]] && ((step >= $(max_steps))); then say "done at step $step"; break; fi
+  probe || { say "probe failed"; exit 1; }
+  if ((STEP >= MAXS)); then say "done at step $STEP"; break; fi
   window
-  RES=(); [[ -n "$step" ]] && RES=(--resume)
-  if ((eager)); then MODE=(--set train.compile=false); MIN=$EAGER_MIN; ((MIN > LEFT)) && MIN=$LEFT; tag=eager
-  else MODE=(--set train.compile=true); MIN=$LEFT; tag=compiled; fi
-  say "start $WIN/$tag from step ${step:-0} for ${MIN} min"
-  python -u -m roboichi.train.pretrain --name "$NAME" "${EXTRA[@]}" "${RES[@]}" "${SYS[@]}" "${MODE[@]}" \
-    --set train.max_minutes="$MIN" >> "$LOG" 2>&1
+  RES=(); ((STEP >= 0)) && RES=(--resume)
+  if ((WANT_COMPILE && STEP >= eager_until)); then
+    MODE=(--set train.compile=true); MIN=$LEFT; tag=compiled
+  else
+    MODE=(--set train.compile=false); tag=eager; MIN=$LEFT
+    ((WANT_COMPILE)) && MIN=$(python -c "print(min($LEFT, $EAGER_MIN))")
+  fi
+  start=$STEP; lines=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+  say "start $WIN/$tag from checkpoint step $start for $MIN min"
+  "${TR[@]}" "${RES[@]}" "${SYS[@]}" "${MODE[@]}" --set train.max_minutes="$MIN" >> "$LOG" 2>&1
   rc=$?
-  now_step=$(last_step)
-  say "exit rc=$rc at checkpoint step ${now_step:-none}; $(grep 'eval step' "$LOG" | tail -1)"
-  if ((rc == 0)); then fails=0; eager=0; prev=$now_step; continue; fi
-  [[ "$now_step" != "$prev" ]] && fails=0
-  fails=$((fails + 1)); prev=$now_step
-  if [[ -z "$now_step" ]]; then say "failed before the first checkpoint; stopping"; exit 1; fi
-  if ((fails >= MAX_FAILS)); then say "$fails consecutive failures without progress; stopping"; exit 1; fi
-  ((eager)) && say "failed in eager mode too (not the compile bug?)"
-  eager=1
+  probe || { say "probe failed"; exit 1; }
+  say "exit rc=$rc, checkpoint step $start -> $STEP; $(grep 'eval step' "$LOG" | tail -1)"
+  if ((rc == 0)); then fails=0; continue; fi
+  last_logged=$(tail -n +"$((lines + 1))" "$LOG" | grep -oP '^step \K[0-9]+' | tail -1)
+  if ((STEP > start)); then fails=0; else fails=$((fails + 1)); fi
+  if ((fails >= MAX_FAILS)); then say "$fails consecutive failed launches without progress; stopping"; tail -5 "$LOG" | tee -a "$SUP"; exit 1; fi
+  [[ $tag == eager ]] && say "failed in eager mode too (not the known compile bug?)"
+  eager_until=$(( ${last_logged:-$STEP} + 1 ))
+  ((eager_until <= STEP)) && eager_until=$((STEP + 1))
+  say "eager until a checkpoint passes step $eager_until"
 done

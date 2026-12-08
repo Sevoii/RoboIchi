@@ -959,12 +959,20 @@ def main(argv=None):
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--allow-config-change", action="store_true",
                     help="on --resume, continue even if schedule/max_steps/muon_impl differ from the checkpoint")
+    ap.add_argument("--probe", action="store_true",
+                    help="print the run dir, latest valid checkpoint step and max_steps as JSON, then exit")
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.set)
     if a.name:
         cfg["name"] = a.name
     runs = Path(cfg["runs_dir"]) if cfg["runs_dir"] else repo_root() / "runs"
     run_dir = runs / re.sub(r"[^\w.-]", "_", cfg["name"])
+    if a.probe:  # for scripts/train_supervisor.sh: same run dir / checkpoint discovery / target as a real launch
+        cks = ckptio.list_checkpoints(run_dir) if run_dir.is_dir() else []
+        step = int(ckptio.read_meta(cks[-1])["step"]) if cks else -1
+        print(json.dumps({"run_dir": str(run_dir), "step": step, "ckpt": str(cks[-1]) if cks else "",
+                          "max_steps": int(cfg["train"]["max_steps"]), "compile": bool(cfg["train"]["compile"])}))
+        return
     ck = None
     if a.resume:  # decide before touching the run directory
         ck = (ckptio.list_checkpoints(run_dir) or [None])[-1] if run_dir.is_dir() else None
