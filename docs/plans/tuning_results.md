@@ -588,3 +588,7 @@ Findings:
 - Eager mode passes the same batches, and Windows logged no driver reset. So this is a compile bug triggered by a specific batch shape, not hardware and not model code.
 - The gate_b model compiles to different kernels and has not hit it.
 - **Open:** find the triggering shape, by replaying the data stream from step 5000 and logging batch shapes. Then work around it, for example by padding to a multiple or marking dynamic dims, or try a newer PyTorch, before the long dense run.
+
+### 10.6 Real dense core (`model.core_ffn = "dense"`, 2026-12-08)
+
+The dense runs in §10.4–10.5 used a degenerate MoE (one expert, top-1 softmax). Branch `wp/dense` adds a real dense core. The looped core blocks are the same SwiGLU blocks as the prelude and coda, so there is no router, no routing statistics and no balance or z losses. At base size it has 43.2M parameters (total = active), and a smoke run reaches about 33k tok/s compiled on the 3060. This is now the default architecture in `configs/base.toml` and `configs/proxy.toml`. The main pretraining run `base_dense_1ep` (one epoch, 61,035 steps) uses it under `scripts/train_supervisor.sh`.
