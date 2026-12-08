@@ -206,12 +206,12 @@ def test_cursor_resume_matches_the_stream(sample_index, workers):
 
     def loader(**kw):
         ds = PretrainDataset(sample_index, "train", seed=5)
-        return make_loader(ds, tokens_per_batch=2048, num_workers=workers, bucket_size=8, pin_memory=False, **kw)
+        return make_loader(ds, tokens_per_batch=1024, num_workers=workers, bucket_size=8, pin_memory=False, **kw)
 
     full = list(loader(track=True))
     w = max(1, workers)
     assert len(full) > 2 * w + 3
-    for skip in (1, w, w + 1, len(full) - 2):
+    for skip in (1, w, w + 1, 2 * w + 1):  # before any worker runs dry (the trainer checks that case)
         cursors = [None] * w
         for b in full[:skip]:
             cursors[b[CURSOR]["w"]] = b[CURSOR]
