@@ -592,3 +592,14 @@ Findings:
 ### 10.6 Real dense core (`model.core_ffn = "dense"`, 2026-12-08)
 
 The dense runs in §10.4–10.5 used a degenerate MoE (one expert, top-1 softmax). Branch `wp/dense` adds a real dense core. The looped core blocks are the same SwiGLU blocks as the prelude and coda, so there is no router, no routing statistics and no balance or z losses. At base size it has 43.2M parameters (total = active), and a smoke run reaches about 33k tok/s compiled on the 3060. This is now the default architecture in `configs/base.toml` and `configs/proxy.toml`. The main pretraining run `base_dense_1ep` (one epoch, 61,035 steps) uses it under `scripts/train_supervisor.sh`.
+
+#### Compile crash: not a batch shape (2026-12-08)
+
+`base_dense_1ep` hit the CUDA "unknown error" twice overnight: in the first launch, after step 4,280, and in the launch from step 5,201, after step 7,270. Both times the supervisor recovered by itself. To look for a trigger batch, the training data stream was replayed on CPU for steps 1–7,300 and every micro-batch shape was logged. The replay matches the run's logged micro-batch counts and token totals exactly. `base_dense_5h` used the same data settings, so its crash windows map onto the same stream.
+
+- **Shapes:** across 41,855 micro-batches there are 165 distinct (batch, length) shapes. B ranges 1–35 and L 448–2048, padded to multiples of 64. Every shape in the four crash windows (1ep 4,281–4,290 and 7,271–7,280; 5h 5,221–5,230 and 5,241–5,250) also occurs at least 5 times elsewhere, mostly hundreds to thousands of times. No new B or L, and so no recompile, appears after step 3,528.
+- **Not reproducible per batch:** in `base_dense_5h`, the retry from step 5,000 passed the first crash window and failed 20 steps later. `base_dense_1ep` ran compiled through steps 5,221–5,250 without a crash.
+- **Different kernels:** the failing kernel differs between crashes (`new_zeros` in backward, rotary cos/sin in backward, or the loss sum). With asynchronous CUDA errors that is where the fault was noticed, not necessarily where it happened.
+- **No warning in telemetry:** the GPU was at 76 °C and 154–166 W, with memory at 9.5–10.9 GB of 12 GB, in the samples before each crash. Windows logged no display-driver, dxgkrnl or WHEA events.
+- **Conclusion:** the crash is a nondeterministic GPU or driver fault under sustained compiled load. It happens about once every 3,000 compiled steps (about 1.5 h). It is not a codegen bug tied to one input shape, so padding or bucketing shapes would not fix it. Eager mode has not crashed yet, but it has only run for a few hours. The supervisor's eager fallback handles it, at a cost of about 45 min per crash.
+- **Possible next steps:** run a repro with `CUDA_LAUNCH_BLOCKING=1` and `compute-sanitizer` to find the faulting kernel; test a newer Windows or WSL NVIDIA driver; check whether a modest power or clock cap stops it.
