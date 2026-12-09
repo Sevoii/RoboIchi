@@ -8,11 +8,12 @@
 #   one trainer process with max_minutes set to the time left in the window. The trainer finishes its current step,
 #   evaluates and checkpoints on timeout, so a handoff overruns the boundary by a few minutes. The next window resumes
 #   (system.*, compile and max_minutes are free on resume).
-# - Compile-crash guard: torch.compile has a reproducible, batch-shape-specific CUDA "unknown error" in an inductor
-#   kernel (docs/plans/tuning_results.md §10.5). On a non-zero exit, the next launch is eager (train.compile=false)
-#   and stays eager until a checkpoint lands past the last step the failed launch logged, then goes back to compiled.
-#   Runs that ask for train.compile=false stay eager throughout. Stops after MAX_FAILS consecutive failed launches
-#   that made no checkpoint progress (also covers configuration errors, which fail every time).
+# - Crash restarts: a non-zero exit is followed by a resume from the latest checkpoint in the same mode. The CUDA
+#   "unknown error" (docs/plans/tuning_results.md §10.6) also hits eager launches, so falling back to eager only cost
+#   speed; EAGER_FALLBACK=1 restores the old behaviour (after a crash, eager until a checkpoint passes the crashed
+#   step, EAGER_MIN minutes at most per launch). Runs that ask for train.compile=false stay eager throughout. Stops
+#   after MAX_FAILS consecutive failed launches that made no checkpoint progress (also covers configuration errors,
+#   which fail every time).
 # - Run dir, latest valid checkpoint and the target step come from `pretrain --probe` with the same arguments, so they
 #   match what the trainer itself resolves (runs_dir, name sanitising, damaged/partial checkpoints skipped).
 # - Done when the latest valid checkpoint reaches train.max_steps.
@@ -23,7 +24,7 @@ EXTRA=("$@")
 DAY_START=${DAY_START:-0800}; DAY_END=${DAY_END:-1730}
 [[ $DAY_START =~ ^[0-2][0-9][0-5][0-9]$ && $DAY_END =~ ^[0-2][0-9][0-5][0-9]$ && $DAY_START < $DAY_END ]] \
   || { echo "DAY_START/DAY_END must be HHMM with DAY_START < DAY_END"; exit 2; }
-EAGER_MIN=${EAGER_MIN:-60}; MAX_FAILS=${MAX_FAILS:-4}; NO_DAY=${NO_DAY:-0}
+EAGER_FALLBACK=${EAGER_FALLBACK:-0}; EAGER_MIN=${EAGER_MIN:-60}; MAX_FAILS=${MAX_FAILS:-4}; NO_DAY=${NO_DAY:-0}
 . .venv/bin/activate
 TR=(python -u -m roboichi.train.pretrain --name "$NAME" "${EXTRA[@]}")
 
@@ -79,6 +80,7 @@ while true; do
   last_logged=$(tail -n +"$((lines + 1))" "$LOG" | grep -oP '^step \K[0-9]+' | tail -1)
   if ((STEP > start)); then fails=0; else fails=$((fails + 1)); fi
   if ((fails >= MAX_FAILS)); then say "$fails consecutive failed launches without progress; stopping"; tail -5 "$LOG" | tee -a "$SUP"; exit 1; fi
+  ((EAGER_FALLBACK)) || { say "restarting $tag from the latest checkpoint"; continue; }
   [[ $tag == eager ]] && say "failed in eager mode too (not the known compile bug?)"
   eager_until=$(( ${last_logged:-$STEP} + 1 ))
   ((eager_until <= STEP)) && eager_until=$((STEP + 1))
