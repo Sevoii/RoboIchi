@@ -626,3 +626,17 @@ The data stream is deterministic per (seed, epoch, workers). The DataLoader take
 
   New tests cover the mid-game, omniscient and field-validation cases. Full suite after the fixes: 334 passed, 19 skipped (more tests run with the shard sample present). The CPU end-to-end check still gives an identical stream.
 - **Live run.** `base_dense_1ep` was moved onto this code at its step-18,000 restart. Its checkpoint had no cursors, so that resume used placeholders: 103,233 batches in about 18 min, after which it trained compiled at 34.4k tok/s. The step-18,500 checkpoint has cursors for all 4 workers: 26,525 batches each, summing to `batch_in_epoch` 106,100, with offsets on 128-sample windows. The next crash restart should therefore resume in seconds. The review fixes went into the run's checkout at step 18,500, so they take effect at its next restart.
+
+#### `base_dense_1ep` finished (2026-12-09)
+
+The run ended at step 43,150 (2 data passes) at 16:12 on 12-09. From the 03:34 switch to compiled-only restarts until the end, the supervisor recovered from 18 CUDA crashes, each resuming from loader cursors in seconds.
+
+| Step | Val NLL | acc_w | EMA val NLL |
+|---|---|---|---|
+| 4,000 | 0.5256 | 0.799 | 0.5006 |
+| 12,000 | 0.4824 | 0.813 | 0.4655 |
+| 24,000 | 0.4623 | 0.821 | 0.4532 |
+| 36,000 | 0.4484 | 0.825 | 0.4470 |
+| 43,150 | 0.4477 | 0.826 | 0.4452 |
+
+Validation gains flatten over the second pass (EMA 0.4532 → 0.4452 across the last 19k steps). Exports: `best_00038000`, `best_00039000`, and the final checkpoint `ckpt_00043150_00043150` (with EMA).
