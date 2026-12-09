@@ -614,4 +614,14 @@ The data stream is deterministic per (seed, epoch, workers). The DataLoader take
   - unit tests compare the resumed stream with the uninterrupted one for 0, 2 and 3 workers and several skip offsets;
   - a CPU end-to-end run (proxy model, real data, 4 workers) checkpointed at batch 131 with cursors [33, 33, 33, 32], resumed with "131 batches skipped without reading them", and the next 14 windows were identical;
   - the full test suite passes: 321 passed, 25 skipped.
-- **Live run.** `base_dense_1ep` was moved onto this code at its step-18,000 restart. Its checkpoint had no cursors, so that resume used placeholders: 103,233 batches. Checkpoints from then on carry cursors.
+- **Codex review** (`docs/reviews/RESUME_REVIEW.md`, gitignored). It approved the placeholder path for the live run and found two cursor bugs, neither of which applies to the live configuration (player view, bucket 128). Both are fixed:
+  - with `seat="all"` and a bucket size that is not a multiple of 4, a window can start inside a game. `iter_from` now regenerates that game and drops its first seats, which is valid because each game's RNG is derived from its id;
+  - with the omniscient-only view, `samples_per_game` assumed 4 seats, so a cursor resume could seek to the wrong game. It is now 1 for that view.
+
+  Also from the review:
+  - cursor fields are validated before use;
+  - tracking keeps saved cursors only when the resume actually used them;
+  - loading restores `batch_in_epoch` and the cursors, so a save made before the next batch keeps the position.
+
+  New tests cover the mid-game, omniscient and field-validation cases. Full suite after the fixes: 334 passed, 19 skipped (more tests run with the shard sample present). The CPU end-to-end check still gives an identical stream.
+- **Live run.** `base_dense_1ep` was moved onto this code at its step-18,000 restart. Its checkpoint had no cursors, so that resume used placeholders: 103,233 batches in about 18 min, after which it trained compiled at 34.4k tok/s. The step-18,500 checkpoint has cursors for all 4 workers: 26,525 batches each, summing to `batch_in_epoch` 106,100, with offsets on 128-sample windows. The next crash restart should therefore resume in seconds. The review fixes went into the run's checkout at step 18,500, so they take effect at its next restart.
