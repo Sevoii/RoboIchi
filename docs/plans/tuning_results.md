@@ -601,6 +601,7 @@ The dense runs in §10.4–10.5 used a degenerate MoE (one expert, top-1 softmax
 - **Not reproducible per batch:** in `base_dense_5h`, the retry from step 5,000 passed the first crash window and failed 20 steps later. `base_dense_1ep` ran compiled through steps 5,221–5,250 without a crash.
 - **Different kernels:** the failing kernel differs between crashes (`new_zeros` in backward, rotary cos/sin in backward, or the loss sum). With asynchronous CUDA errors that is where the fault was noticed, not necessarily where it happened.
 - **No warning in telemetry:** the GPU was at 76 °C and 154–166 W, with memory at 9.5–10.9 GB of 12 GB, in the samples before each crash. Windows logged no display-driver, dxgkrnl or WHEA events.
+- **Update (2026-12-09):** eager launches crash too (4 of 6 crashes between 20:52 on 12-08 and 02:00 on 12-09), so the eager fallback was dropped. The supervisor now restarts compiled.
 - **Conclusion:** the crash is a nondeterministic GPU or driver fault under sustained compiled load. It happens about once every 3,000 compiled steps (about 1.5 h). It is not a codegen bug tied to one input shape, so padding or bucketing shapes would not fix it. Eager mode has not crashed yet, but it has only run for a few hours. The supervisor's eager fallback handles it, at a cost of about 45 min per crash.
 - **Possible next steps:** run a repro with `CUDA_LAUNCH_BLOCKING=1` and `compute-sanitizer` to find the faulting kernel; test a newer Windows or WSL NVIDIA driver; check whether a modest power or clock cap stops it.
 
