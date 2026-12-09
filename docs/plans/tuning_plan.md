@@ -141,3 +141,8 @@ Estimated GPU time: ~9-11 proxy runs x ~22 min + 2 x 30 min base ~= 4.5-5 h.
 
     Each path checks alignment and falls back to the next. Tests check that the stream after resume is identical to the uninterrupted one. Results are in `tuning_results.md` §10.6.
   - Also fixed: the supervisor crashed at launch under `set -u` when `NO_DAY` was unset. The live run had started before that commit, so it was not affected until the relaunch.
+  - **Correction (2026-12-09): one epoch is about 21.6k steps, not 61,035.**
+    - The 61,035-step plan came from 2.26M train games × about 1.8k tokens per game (the figure in `model_plan.md`), which is about 4.0B tokens, divided by 65,536 tokens per step.
+    - Measured on the live config (`seat="random"`, `history_dropout=0.15`, 3,000 samples), a sample has 684 real tokens on average (median 702, none truncated at 2048). That makes an epoch 1.55B tokens, or 23.6k steps at exactly 65,536.
+    - A step actually takes slightly more than its budget, because the micro-batch that crosses 65,536 tokens is kept whole. That gives about 21.6k steps per epoch.
+    - The run finished its first data epoch at about step 21.6k. `max_steps=61035` is about 2.8 epochs.
