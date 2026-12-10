@@ -1,0 +1,60 @@
+# Round format (docs/plans/round_format_plan.md): one sequence per (round, seat), per-decision heads.
+# Copy of configs/base.toml with the format switched; tuning (LR, batch size, weights) comes later.
+name = "round_base"
+
+[model]
+preset = "base"
+format = "round"
+core_ffn = "dense"           # plain SwiGLU looped core; the moe_* / n_experts keys below only apply with core_ffn = "moe"
+moe_gate = "sigmoid_norm"
+moe_top_k = 4
+n_experts = 32
+moe_expert_div = 4
+
+[data]
+format = "round"
+seat = "all"                 # every (round, seat) is a sample
+max_len = 128                # rounds longer than this are dropped (counted), never truncated
+block_games = 64             # rounds are shuffled inside blocks of this many consecutive games
+dragon_rot = "random"        # white -> green -> red rotation, train only
+suit_perm = "random"
+tokens_per_batch = 16384    # sequences are ~75 tokens (max 128): a micro-batch holds a few hundred rounds
+bucket_size = 1024           # length-sorting window (sequences); round lengths are so uniform that a wide window is cheap
+pad_to_multiple = 16         # 64 would pad a 75-token round to 128
+num_workers = 4  # NOTE: the worker count is part of the data-stream identity
+
+[optim]
+lr_adamw = 2e-3   # as base.toml
+lr_muon = 2e-3
+warmup_steps = 200
+
+[train]
+max_steps = 100000          # run length: to be decided (user); set with --set train.max_steps=...
+tokens_per_step = 65536     # as base.toml
+compile = true
+ema_decay = 0.999
+eval_every = 1000
+ckpt_every = 1000
+# init_from = "runs/base_dense_1ep"   # warm start: copy only the transformer trunk of a (game-format) checkpoint
+
+[moe]
+balance = "bias"
+bias_update = 0.02
+router_optimizer = "adamw"
+router_wd = 0.0
+
+[loss]                      # policy head weights (turn_action / discard / response 1, kan_select 0.5, copy heads 0.2); aux as in proxy
+w_z = 1e-4
+w_next_kind = 0.1           # set the three w_next_* to 0 to switch the next-token head off (it is then not even computed)
+w_next_actor = 0.04
+w_next_tile = 0.04
+w_tenpai = 0.1
+w_waits = 0.1
+w_shanten = 0.1
+w_outcome = 0.1
+w_turn_action = 1.0
+w_discard = 1.0
+w_response = 1.0
+w_kan_select = 0.5
+w_discard_copy = 0.2
+w_call_red = 0.2

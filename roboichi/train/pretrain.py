@@ -34,7 +34,8 @@ from roboichi.model import MahjongModel, preset
 from roboichi.data.pretrain import expand_dec_mask
 from roboichi.train.moe_spec import SpecCounts
 from roboichi.train.muon import BatchedMuon
-from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss
+from roboichi.model.loss import LossConfig, add_denoms, denominators, pretrain_loss, round_rates
+from roboichi.model.actions import HEADS as ROUND_HEADS
 
 
 def _kernel32():
@@ -113,7 +114,10 @@ DEFAULTS = {
     "loss": {},                    # LossConfig overrides
     "data": {"index_path": "", "tokens_per_batch": 32768, "num_workers": 4, "seat": "random", "max_len": 2048,
              "history_dropout": 0.15, "suit_perm": "random", "pad_to_multiple": 64, "bucket_size": 128,
-             "eval_batches": 16, "eval_workers": 0, "train_split": "train", "val_split": "val"},
+             "eval_batches": 16, "eval_workers": 0, "train_split": "train", "val_split": "val",
+             # format "round": one sample per (round, seat) (needs model.format = "round"); rounds are shuffled inside blocks of
+             # block_games consecutive games (seekable, so resume stays exact); dragon_rot "random" | 0 | 1 | 2 | null (train only)
+             "format": "game", "block_games": 64, "dragon_rot": "random"},
     "optim": {"lr_adamw": 1e-3, "lr_muon": 1e-3, "wd_adamw": 0.01, "wd_muon": 0.01, "betas": [0.9, 0.95],
               "muon_momentum": 0.95, "muon_impl": "batched", "muon_workspace_mib": 16, "grad_clip": 1.0, "warmup_steps": 200, "schedule": "cosine",
               "min_lr_ratio": 0.1, "decay_frac": 0.2},
@@ -138,7 +142,11 @@ DEFAULTS = {
               # optimizer step (shadow = raw until ema_start_step). Buffers (MoE route bias) are never averaged: eval/export
               # use the live buffers. ema_eval "both"|"ema"|"raw" (val_ema/... = EMA weights); best_on "auto"|"ema"|"raw"
               # picks the metric for the best export (auto: EMA when it is evaluated).
-              "ema_decay": 0.0, "ema_start_step": 0, "ema_eval": "both", "best_on": "auto"},
+              "ema_decay": 0.0, "ema_start_step": 0, "ema_eval": "both", "best_on": "auto",
+              # init_from: a checkpoint (run / export / checkpoint dir or model.safetensors) whose transformer trunk (prelude,
+              # core, coda blocks, loop embedding, final norm) initialises a NEW run; embeddings and heads stay fresh (ignored
+              # on --resume, the checkpoint wins). "" = off.
+              "init_from": ""},
     # loss.label_smoothing (LossConfig, default 0): eps mass spread over the LEGAL actions only (policy and kan-select);
     # val/policy_nll and loss/policy stay the unsmoothed NLL, the smoothed training loss is loss/policy_smooth.
 }
@@ -294,7 +302,13 @@ class Trainer:
         mcfg = dict(cfg["model"])
         mcfg["moe_balance"] = cfg["moe"]["balance"]
         self.mcfg = preset(mcfg.pop("preset"), **mcfg)
-        self.model = MahjongModel(self.mcfg).to(self.device)
+        self.round = self.mcfg.format == "round"
+        if self.round != (cfg["data"]["format"] == "round"):
+            raise ValueError(f"model.format ({self.mcfg.format!r}) and data.format ({cfg['data']['format']!r}) must match")
+        self.model = MahjongModel(self.mcfg)
+        if t["init_from"]:
+            self.warm_start(t["init_from"])
+        self.model = self.model.to(self.device)
         self.fwd = torch.compile(self.model) if t["compile"] else self.model
         self.lcfg = LossConfig(**cfg["loss"])
         if cfg["moe"]["balance"] == "bias":
@@ -322,6 +336,7 @@ class Trainer:
         self.train_factory = train_factory
         self._val = val_batches
         self.stream = None
+        self._train_ds = None
         for key in ("tokens_per_step",):
             v = cfg["train"][key]
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
@@ -337,6 +352,18 @@ class Trainer:
             self.tb = SummaryWriter(str(self.run_dir / "tb"))
         except Exception:
             pass
+
+    TRUNK_PREFIXES = ("backbone.prelude.", "backbone.core.", "backbone.coda.", "backbone.norm.", "backbone.loop_embed.")
+
+    def warm_start(self, path):
+        """Copy only the transformer trunk of a checkpoint (any format) into the fresh model; embeddings and heads stay
+        random. Goes through ``load_state_dict`` so old-layout MoE weights are stacked as usual."""
+        sd = {k: v for k, v in ckptio.load_model_weights(path).items() if k.startswith(self.TRUNK_PREFIXES)}
+        res = self.model.load_state_dict(sd, strict=False)
+        missing = [k for k in res.missing_keys if k.startswith(self.TRUNK_PREFIXES)]
+        if res.unexpected_keys or missing:
+            raise ValueError(f"init_from {path}: trunk does not match this model (unexpected {res.unexpected_keys}, missing {missing})")
+        print(f"init_from {path}: copied {len(sd)} trunk tensors (embeddings and heads fresh)", flush=True)
 
     # ---- data -----------------------------------------------------------------------------------------------
     def _index_path(self):
@@ -364,7 +391,8 @@ class Trainer:
         d = self.cfg["data"]
         ds = PretrainDataset(self._index_path(), d["train_split"], seat=d["seat"], suit_perm=d["suit_perm"],
                              history_dropout=d["history_dropout"], max_len=d["max_len"], seed=self.cfg["train"]["seed"],
-                             epoch=epoch)
+                             epoch=epoch, **self._round_kwargs())
+        self._train_ds = ds
         loader = make_loader(ds, d["tokens_per_batch"], d["num_workers"], d["pad_to_multiple"], d["bucket_size"],
                              pin_memory=self.device.type == "cuda", worker_init_fn=self.worker_init_fn, skip=skip,
                              cursors=cursors, track=True)
@@ -372,10 +400,15 @@ class Trainer:
         loader.generator = torch.Generator().manual_seed(self.cfg["train"]["seed"] * 1_000_003 + epoch)
         return iter(loader)
 
+    def _round_kwargs(self):
+        d = self.cfg["data"]
+        return {"format": "round", "block_games": d["block_games"], "dragon_rot": d["dragon_rot"]} if self.round else {}
+
     def val_batches(self):
         if self._val is None:
             d = self.cfg["data"]
-            ds = PretrainDataset(self._index_path(), d["val_split"], seat="random", max_len=d["max_len"], seed=0)
+            ds = PretrainDataset(self._index_path(), d["val_split"], seat=d["seat"] if self.round else "random",
+                                 max_len=d["max_len"], seed=0, **self._round_kwargs())
             loader = make_loader(ds, d["tokens_per_batch"], d["eval_workers"], d["pad_to_multiple"],
                                  d["bucket_size"], pin_memory=False, worker_init_fn=self.worker_init_fn)
             loader.generator = torch.Generator().manual_seed(12345)
@@ -562,10 +595,11 @@ class Trainer:
         for f in cores:
             f.jitter = jit
         mc = None  # window sums of the routing statistics: valid_n, assign, psum, ent_sum, rows
+        fwd_kw = {"next_token": self._next_token()} if self.round else {}
         for b in window:
             b = to_device(b, self.device)
             with self._autocast():
-                out = self.fwd(b)
+                out = self.fwd(b, **fwd_kw)
                 loss, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl, denoms)
             self.scaler.scale(loss).backward()
             if self.moe:
@@ -638,6 +672,8 @@ class Trainer:
             rec["moe/ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
             rec["moe/ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
             rec["moe/min_share"], rec["moe/max_share"] = float(sm["share"].min()), float(sm["share"].max())
+        if self.round and self._train_ds is not None:  # rounds dropped by the loader workers so far (this epoch)
+            rec.update({f"data/rounds_{k}": v for k, v in self._train_ds.drop_stats().items()})
         if self.device.type == "cuda":
             rec["mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
         return rec
@@ -683,9 +719,75 @@ class Trainer:
                 print(f"WARNING {where}: core block {j} experts {bad} below {lo:.2%} slot share (fraction of top-k assignments; token coverage = k x slot share) "
                       f"({[round(float(row[e]), 4) for e in bad]})", flush=True)
 
+    def _next_token(self):
+        """The next-token head is only computed when some next-token loss weight is non-zero."""
+        return any(getattr(self.lcfg, k) for k in ("w_next_kind", "w_next_actor", "w_next_tile"))
+
+    @torch.no_grad()
+    def _evaluate_round(self):
+        """Round-format validation: per-head NLL / accuracy, joint NLL, riichi / call / pass rates, aux terms."""
+        self.model.eval()
+        heads_n = {"turn_action": "turn_action", "discard": "discard", "response": "response", "kan_select": "kan_select",
+                   "discard_copy": "discard_copy", "call_red": "call_red"}
+        sums, den, other, rates, n_dec, nb, mc = {}, {}, {}, {}, 0, 0, None
+        n_nonforced = dict.fromkeys(ROUND_HEADS, 0)
+        spec = SpecCounts(self.mcfg.n_core, self.mcfg.n_experts, self.device) if self.moe else None
+        for cpu in self.val_batches():
+            b = to_device(cpu, self.device)
+            d = denominators(b)
+            with self._autocast():
+                out = self.fwd(b, next_token=self._next_token())
+                _, terms, _ = pretrain_loss(out, b, self.lcfg, self.model.heads.hl)
+            for h in ROUND_HEADS:
+                for key in (h, f"acc_{h}"):
+                    sums[key] = sums.get(key, 0.0) + float(terms[key]) * max(d[h], 1e-6)
+                den[h] = den.get(h, 0.0) + d[h]
+            for key in ("joint_nll", "joint_nll_full"):
+                sums[key] = sums.get(key, 0.0) + float(terms[key]) * max(d["joint"], 1e-6)
+            den["joint"] = den.get("joint", 0.0) + d["joint"]
+            for k, v in terms.items():
+                if k not in sums and k not in ("total", "policy") and not k.startswith(("acc_", "joint_")) and k not in heads_n:
+                    other[k] = other.get(k, 0.0) + float(v)
+            for h_i, h in enumerate(ROUND_HEADS):
+                n_nonforced[h] += int((b["dec_hw"][:, h_i] > 0).sum())
+            for k, v in round_rates(out, b).items():
+                rates[k] = rates.get(k, 0.0) + v
+            n_dec += len(b["dec_weight"])
+            if self.moe:
+                part = [out[k].float().cpu() for k in MOE_KEYS[:4]]
+                spec.add(out, b)
+                mc = part if mc is None else [m + p for m, p in zip(mc, part)]
+            nb += 1
+        div = lambda a, b: float(a / b) if b else None  # noqa: E731
+        rec = {"val/joint_nll": div(sums.get("joint_nll", 0.0), den.get("joint", 0.0)),
+               "val/joint_nll_full": div(sums.get("joint_nll_full", 0.0), den.get("joint", 0.0)), "val/n_decisions": n_dec}
+        rec["val/policy_nll"] = rec["val/joint_nll"]  # the key older tooling reads
+        for h in ROUND_HEADS:
+            rec[f"val/{h}_nll"] = div(sums.get(h, 0.0), den.get(h, 0.0))
+            rec[f"val/{h}_acc"] = div(sums.get(f"acc_{h}", 0.0), den.get(h, 0.0))
+            rec[f"val/{h}_n"] = n_nonforced[h]
+        for name in ("riichi", "call", "pass"):
+            n = rates.get(f"{name}_n", 0.0)
+            rec[f"val/{name}_n"] = int(n)
+            rec[f"val/{name}_rate_pred"] = div(rates.get(f"{name}_pred", 0.0), n)
+            rec[f"val/{name}_rate_human"] = div(rates.get(f"{name}_human", 0.0), n)
+        for k, v in other.items():
+            rec[f"val/{k}"] = v / max(nb, 1)
+        if mc is not None:
+            sm = moe_summary(*mc)
+            rec["val/expert_usage"] = sm["share"].round(decimals=4).tolist()
+            rec["val/router_ent_tok"] = sm["ent_tok"].round(decimals=4).tolist()
+            rec["val/router_ent_mean"] = sm["ent_mean"].round(decimals=4).tolist()
+            self.warn_shares(sm["share"], "val")
+            rec.update(spec.result())
+        self.model.train()
+        return rec
+
     @torch.no_grad()
     def evaluate(self):
         """Validation metrics of the live (raw) weights, keys ``val/...``."""
+        if self.round:
+            return self._evaluate_round()
         self.model.eval()
         n_cls = 7
         S = {"nll": 0.0, "w": 0.0, "acc_w": 0.0, "n": 0, "correct": 0, "kan_n": 0, "kan_c": 0, "kan_forced": 0,
@@ -793,13 +895,18 @@ class Trainer:
         return ckpts[-1] if ckpts else None
 
     STREAM_KEYS = {"data": ("tokens_per_batch", "num_workers", "seat", "max_len", "history_dropout", "suit_perm",
-                            "pad_to_multiple", "bucket_size", "train_split"),
+                            "pad_to_multiple", "bucket_size", "train_split", "format", "block_games", "dragon_rot"),
                    "train": ("seed", "tokens_per_step")}
+    # keys added after older checkpoints were written: the value those checkpoints implicitly had
+    STREAM_LEGACY = {("data", "format"): "game", ("data", "block_games"): 64, ("data", "dragon_rot"): "random"}
 
     def check_stream_config(self, saved, saved_index=None):
         """The saved (epoch, batch offset) only identifies the same batches under the same stream settings."""
-        bad = [f"{sec}.{k}: saved {saved[sec][k]!r} != current {self.cfg[sec][k]!r}"
-               for sec, keys in self.STREAM_KEYS.items() for k in keys if saved[sec][k] != self.cfg[sec][k]]
+        have = lambda sec, k: saved[sec][k] if k in saved[sec] else self.STREAM_LEGACY[(sec, k)]  # noqa: E731
+        ignore = lambda sec, k: not self.round and k in ("block_games", "dragon_rot")  # noqa: E731  game format: unused
+        bad = [f"{sec}.{k}: saved {have(sec, k)!r} != current {self.cfg[sec][k]!r}"
+               for sec, keys in self.STREAM_KEYS.items() for k in keys
+               if have(sec, k) != self.cfg[sec][k] and not ignore(sec, k)]
         if bad:
             raise ValueError("cannot resume: data-stream settings changed: " + "; ".join(bad))
         mine = self.index_identity()
@@ -997,15 +1104,22 @@ class Trainer:
                             rec["moe/revived"] = revived
                             print(f"  revived (block, expert, source): {revived}", flush=True)
                 self.log(rec)
-                print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f} "
+                joint = f" joint {rec['loss/joint_nll']:.4f}" if self.round else ""
+                print(f"step {self.step} loss {rec['loss/total']:.4f} pol {rec['loss/policy']:.4f}{joint} "
                       f"gn {rec['grad_norm']:.2f} {rec['tokens_per_s']/1e3:.1f}k tok/s", flush=True)
             last = self.step >= t["max_steps"] or timed_out
             best = False
             if self.step % t["eval_every"] == 0 or last:
                 ev = {"step": self.step, **self.evaluate_all()}
                 self.log(ev)
-                print(f"  eval step {self.step} " + " ".join(f"{p} nll {ev[p + '/policy_nll']} acc_w {ev[p + '/acc_weighted']}"
-                                                            for p in ("val", "val_ema") if f"{p}/policy_nll" in ev), flush=True)
+                if self.round:
+                    print(f"  eval step {self.step} " + " ".join(
+                        f"{p} joint_nll {ev[p + '/joint_nll']} acc " + "/".join(
+                            f"{ev[f'{p}/{h}_acc']:.3f}" if ev[f"{p}/{h}_acc"] is not None else "-" for h in ROUND_HEADS)
+                        for p in ("val", "val_ema") if f"{p}/joint_nll" in ev), flush=True)
+                else:
+                    print(f"  eval step {self.step} " + " ".join(f"{p} nll {ev[p + '/policy_nll']} acc_w {ev[p + '/acc_weighted']}"
+                                                                for p in ("val", "val_ema") if f"{p}/policy_nll" in ev), flush=True)
                 nll = ev["val_ema/policy_nll" if self.best_on_ema() else "val/policy_nll"]
                 if nll is not None and nll < self.best_val:
                     self.best_val, best = nll, True

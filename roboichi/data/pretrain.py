@@ -20,8 +20,11 @@ from .index import SPLITS, load_index, shards_root
 
 PAD_KIND = 255
 TOKEN_FIELDS = ("kind", "actor", "target", "tile", "tile2", "sub", "round_idx", "turn",
-                "flags", "meld", "numeric", "hand", "reveal", "hands4")
-SENTINEL_FIELDS = {"kind", "actor", "target", "tile", "tile2", "sub", "meld"}
+                "flags", "meld", "numeric", "hand", "reveal", "hands4", "cat")
+SENTINEL_FIELDS = {"kind", "actor", "target", "tile", "tile2", "sub", "meld", "cat"}
+FORMATS = ("game", "round")
+POS_BITS = 20  # round mode cursor: (block ordinal << POS_BITS) | sample index inside the block
+POS = "_pos"  # round mode: every sample carries the cursor offset that follows it
 
 
 def _shuffled_games(rows, rng, buffer_size):
@@ -54,8 +57,15 @@ class PretrainDataset(IterableDataset):
 
     def __init__(self, index_path, split, views=("player",), seat="random", suit_perm="random",
                  history_dropout=0.15, max_len=2048, aux=True, shuffle_buffer=0,
-                 seed=0, epoch=0, extra_weights_fn=None):
+                 seed=0, epoch=0, extra_weights_fn=None, format="game", block_games=64, dragon_rot="random",
+                 tonpuusen=False):
         super().__init__()
+        if format not in FORMATS:
+            raise ValueError(f"format must be one of {FORMATS}, got {format!r}")
+        if format == "round" and (views != "player" and tuple(views) != ("player",)):
+            raise ValueError("round format supports only the player view")
+        if isinstance(block_games, bool) or not isinstance(block_games, Integral) or not 1 <= block_games <= 4096:
+            raise ValueError("block_games must be an integer from 1 to 4096")
         views = (views,) if isinstance(views, str) else tuple(views)
         if views not in (("player",), ("player", "omniscient"), ("omniscient", "player"),
                          ("omniscient",)):
@@ -87,6 +97,14 @@ class PretrainDataset(IterableDataset):
         self.seed = seed
         self._epoch = torch.tensor(epoch, dtype=torch.int64).share_memory_()
         self.extra_weights_fn = extra_weights_fn
+        self.format = format
+        self.block_games = int(block_games)
+        self.dragon_rot = dragon_rot if self.train else None
+        self.tonpuusen = bool(tonpuusen)
+        if format == "round":
+            self.history_dropout = 0.0
+        # round mode drop counters per loader slot: [too long, ryuuiisou, no decision, kept] (shared with workers)
+        self._drops = torch.zeros(256, 4, dtype=torch.int64).share_memory_()
         distributed = torch.distributed.is_initialized()
         self.rank = torch.distributed.get_rank() if distributed else 0
         self.world_size = torch.distributed.get_world_size() if distributed else 1
@@ -108,12 +126,28 @@ class PretrainDataset(IterableDataset):
     def __iter__(self):
         return self.iter_from(0)
 
+    def next_offset(self, offset, window):
+        """Cursor offset after ``window`` (the samples yielded from ``offset`` on)."""
+        return int(window[-1][POS]) if self.format == "round" else offset + len(window)
+
+    def drop_stats(self):
+        """Round mode: rounds dropped so far by all workers (``too_long``, ``ryuuiisou``, ``no_decision``) and kept."""
+        t = self._drops.sum(0).tolist()
+        return {"too_long": t[0], "ryuuiisou": t[1], "no_decision": t[2], "kept": t[3]}
+
     def iter_from(self, start):
         """This worker's sample stream from sample ``start`` on. Skipped games are never read or tokenized (the
         per-game RNG is derived from ids, so nothing depends on them); a ``start`` inside a game regenerates that
-        game and drops its first samples."""
+        game and drops its first samples.
+
+        Round mode: ``start`` is a cursor offset ``(block ordinal << POS_BITS) | index in the block`` (every sample
+        carries the offset that follows it under ``POS``). Whole blocks before it are skipped by counting
+        (a shard has ceil(games / block_games) blocks), only the block containing ``start`` is regenerated."""
         if start < 0:
             raise ValueError("start must be nonnegative")
+        if self.format == "round":
+            yield from self._iter_rounds(start)
+            return
         per = self.samples_per_game
         games, drop = self._from_game(start // per), start % per
         try:  # a generator itself, so close() still closes the open shard
@@ -173,6 +207,87 @@ class PretrainDataset(IterableDataset):
                 shard.close()
                 # Game arrays are zero-copy slices of the cached shard.
                 game = None
+
+
+    # ---- round format ------------------------------------------------------------------------------------------
+    def _round_samples(self, o, slot):
+        """Slice one whole-game round-format tokenization into one sample per (round, seat); drops (and counts) rounds
+        won with ryuuiisou, longer than max_len (never truncated) and without decisions."""
+        from roboichi.model.actions import derive_head_targets  # lazy: roboichi.model imports this module
+        offs = o["round_offsets"].astype(np.int64)
+        n_rounds = len(offs) - 1
+        bounds = np.searchsorted(o["dec_round"].astype(np.int64), np.arange(n_rounds + 1))
+        dec = {k: v for k, v in o.items() if k.startswith(("dec_", "aux_")) and k != "dec_round"}
+        dec.update(derive_head_targets(o))
+        drops, out = self._drops[slot % len(self._drops)], []
+        for r in range(n_rounds):
+            a, b, da, db = int(offs[r]), int(offs[r + 1]), int(bounds[r]), int(bounds[r + 1])
+            if o["ryuuiisou"][r]:
+                drops[1] += 1
+            elif b - a > self.max_len:
+                drops[0] += 1
+            elif db == da:
+                drops[2] += 1
+            else:
+                drops[3] += 1
+                sample = {k: o[k][a:b] for k in TOKEN_FIELDS if k in o}
+                sample.update({k: v[da:db] for k, v in dec.items()})
+                sample["dec_pos"] = (o["dec_pos"][da:db].astype(np.int64) - a).astype(np.int32)
+                out.append(sample)
+        return out
+
+    def _block_samples(self, shard, shard_id, block, locals_, epoch, slot):
+        samples = []
+        for local in locals_:
+            game = shard.game(int(local))
+            game_rng = np.random.default_rng([self.seed, epoch, shard_id, int(local), 2])
+            seats = (range(4) if self.seat == "all" else (int(game_rng.integers(4)),) if self.seat == "random"
+                     else (self.seat,))
+            weights = self.extra_weights_fn(game) if self.extra_weights_fn else None
+            for seat in seats:
+                seed = int(np.random.default_rng([self.seed, epoch, shard_id, int(local), 4, seat]).bit_generator.random_raw())
+                o = tokenize_game(game, seat=seat, aux=self.aux, extra_weights=weights, format="round",
+                                  suit_perm=self.suit_perm, dragon_rot=self.dragon_rot, seed=seed,
+                                  tonpuusen=self.tonpuusen)
+                samples += self._round_samples(o, slot)
+        if self.train:  # the block permutation depends on (seed, epoch, shard, block) only: seekable and exact
+            order = np.random.default_rng([self.seed, epoch, shard_id, block, 3]).permutation(len(samples))
+            samples = [samples[j] for j in order]
+        return samples
+
+    def _iter_rounds(self, start):
+        worker = get_worker_info()
+        worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
+        slot = self.rank + self.world_size * worker_id
+        slots = self.world_size * workers
+        epoch = self.epoch if self.train else 0
+        order = np.arange(len(self.shards))
+        if self.train:
+            np.random.default_rng([self.seed, epoch]).shuffle(order)
+        want, first = start >> POS_BITS, start & ((1 << POS_BITS) - 1)
+        K, ordinal = self.block_games, 0
+        for i in order[slot::slots]:
+            name, rows = self.shards[i]
+            n_blocks = -(-len(rows) // K)
+            if want >= ordinal + n_blocks:  # the whole shard precedes the cursor
+                ordinal += n_blocks
+                continue
+            rng = np.random.default_rng([self.seed, epoch, int(i), 1])
+            games = list(_shuffled_games(rows, rng, self.shuffle_buffer)) if self.train else list(rows)
+            shard = Shard(self.root / name)
+            try:
+                for b in range(max(0, want - ordinal), n_blocks):
+                    samples = self._block_samples(shard, int(i), b, games[b * K:(b + 1) * K], epoch, slot)
+                    for j in range(first if ordinal + b == want else 0, len(samples)):
+                        sample = samples[j]
+                        # the offset after this sample; the last one of a block points at the start of the next block
+                        sample[POS] = (ordinal + b + 1) << POS_BITS if j + 1 == len(samples) else (ordinal + b) << POS_BITS | (j + 1)
+                        yield sample
+                        samples[j] = None
+                    samples = None
+            finally:
+                shard.close()
+            ordinal += n_blocks
 
 
 def _padded(length, multiple):
@@ -312,7 +427,7 @@ class _BucketedBatches(IterableDataset):
                     yield {SKIPPED: True}
                 else:
                     yield b, ({"w": wid, "n": count, "offset": offset, "rng": state, "idx": j + 1} if self.track else None)
-            offset += len(window)
+            offset = ds.next_offset(offset, window)
             drop = 0
 
 

@@ -42,8 +42,12 @@ class ModelConfig:
     moe_expert_div: int = 1     # routed expert hidden = expert_hidden // moe_expert_div (shared expert unchanged)
     moe_impl: str = "auto"      # routed-expert compute: "auto" | "grouped" (torch._grouped_mm) | "padded" (bmm) | "looped" (reference)
     omniscient: bool = False    # model consumes `hands4` (critic-side input); player view ignores it
+    format: str = "game"        # "game": whole-game sequences, flat 46-action policy | "round": one sequence per round,
+    #                             `cat` embeddings and per-decision heads (docs/plans/round_format_plan.md); stored in checkpoints
 
     def __post_init__(self):
+        if self.format not in ("game", "round"):
+            raise ValueError(f"format must be 'game' or 'round', got {self.format!r}")
         if self.core_ffn not in ("moe", "dense"):
             raise ValueError(f"core_ffn must be 'moe' or 'dense', got {self.core_ffn!r}")
         if self.moe_balance not in ("loss", "bias"):

@@ -18,6 +18,8 @@ from riichienv_ext import KINDS
 
 from roboichi.data.pretrain import expand_dec_mask
 
+from roboichi.model.actions import HEADS
+
 from .embed import CATEGORICAL, NONE
 
 IGNORE = -100
@@ -37,6 +39,13 @@ class LossConfig:
     w_q: float = 0.0
     q_target_key: str = "dec_q_target"  # absent in pretraining; only read when w_q > 0
     label_smoothing: float = 0.0  # eps: policy / kan-select target = (1-eps) on the human action + eps/|legal| on every legal action
+    # Round format only (docs/plans/round_format_plan.md section 4): weight of each policy head's mean loss
+    w_turn_action: float = 1.0
+    w_discard: float = 1.0
+    w_response: float = 1.0
+    w_kan_select: float = 0.5
+    w_discard_copy: float = 0.2
+    w_call_red: float = 0.2
 
 
 def policy_terms_ex(out, batch, eps=0.0):
@@ -111,13 +120,23 @@ def _sum_ce(logits, target):
     return F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), target.reshape(-1), ignore_index=IGNORE, reduction="sum")
 
 
+def is_round(batch_or_out):
+    """Round-format batches carry per-head weights (``dec_hw``), round-format model outputs a ``turn_action`` head."""
+    return "dec_hw" in batch_or_out or "turn_action" in batch_or_out
+
+
 def denominators(batch):
     """Normalisers of every loss term for one batch (python floats). Sum them over an accumulation window and pass
     the result to ``pretrain_loss(..., denoms=...)`` so that the window's gradient equals that of one combined batch."""
     w = batch["dec_weight"].float()
     n = len(w)
     tk, ta, tt = _next_targets(batch)
-    return {"policy": float(w.sum()), "next_kind": float((tk != IGNORE).sum()), "next_actor": float((ta != IGNORE).sum()),
+    if "dec_hw" in batch:  # round format: one denominator per policy head (sum of its decision weights) + the joint NLL
+        hw = batch["dec_hw"].float().sum(0).tolist()
+        heads = dict(zip(HEADS, hw))
+    else:
+        heads = {}
+    return {**heads, "joint": float(w.clamp(min=0).sum()), "policy": float(w.sum()), "next_kind": float((tk != IGNORE).sum()), "next_actor": float((ta != IGNORE).sum()),
             "next_tile": float((tt != IGNORE).sum()), "tenpai": 3.0 * n,
             "waits": float(batch["aux_opp_tenpai"].float().sum()), "shanten": float(n), "outcome": float(n),
             "tokens": float(batch["attention_mask"].sum()), "q": float((w > 0).sum())}
@@ -134,8 +153,10 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
     or from this batch alone.
     """
     d = denoms or denominators(batch)
-    cl = lambda k: max(d[k], 1e-6 if k == "policy" else 1.0)  # noqa: E731
+    cl = lambda k: max(d[k], 1e-6 if k == "policy" or k in HEADS or k == "joint" else 1.0)  # noqa: E731
     w = batch["dec_weight"].float()
+    if is_round(out):
+        return _round_loss(out, batch, cfg, hl, d, cl)
     ce, correct, ce_s = policy_terms_ex(out, batch, cfg.label_smoothing if 0.0 <= cfg.label_smoothing < 1.0 else 0.0)
     terms = {"policy": torch.where(w > 0, ce, 0.0).mul(w).sum() / cl("policy")}  # weight-0 rows never contribute
     # "policy" is always the unsmoothed NLL (comparable across runs); with label smoothing the smoothed loss is
@@ -171,3 +192,121 @@ def pretrain_loss(out, batch, cfg: LossConfig, hl=None, denoms=None):
         terms["q"] = (hl.loss(q, qt) * (w > 0)).sum() / cl("q")
         total = total + cfg.w_q * terms["q"]
     return total, {k: v.detach() for k, v in terms.items()}, {"ce": ce.detach(), "correct": correct}
+
+
+# ------------------------------------------------------------------------------------------------ round format
+def _ce_rows(logits, target, legal, eps):
+    """Per-row CE of a categorical head (target -1 / unusable rows give 0), argmax hit, and the legal-only smoothed CE."""
+    valid = target >= 0
+    lp = F.log_softmax(logits.float(), -1)
+    ce = -lp.gather(1, target.clamp(min=0)[:, None])[:, 0]
+    ce = torch.where(valid & torch.isfinite(ce), ce, 0.0)
+    correct = (logits.argmax(-1) == target) & valid
+    if eps <= 0:
+        return ce, correct, ce
+    uniform = -lp.masked_fill(~legal, 0.0).sum(-1) / legal.sum(-1).clamp(min=1)
+    return ce, correct, (1.0 - eps) * ce + eps * torch.where(valid, uniform, 0.0)
+
+
+def _bce_rows(logits, label, applies):
+    """Per-row sum of the BCE over the applicable bits and whether all of them are predicted right. logits/label/applies [N, n]."""
+    bce = F.binary_cross_entropy_with_logits(logits.float(), label.float(), reduction="none")
+    right = (logits > 0) == label.bool()
+    return (bce * applies).sum(-1), (right | ~applies).all(-1) & applies.any(-1)
+
+
+def round_head_terms(out, batch, eps=0.0):
+    """Per-decision NLL / hit / training loss of every round-format head (all [N], 0 where the head does not apply).
+
+    Returns {head: (nll, correct, train_loss)} plus ``red_nll`` / ``tsumogiri_nll`` / ``call_nll`` pieces of the copy heads
+    under the ``parts`` key (used by the joint NLL)."""
+    from roboichi.model.model import expand_bits
+    n_t = batch["dec_turn_t"].long()
+    d_t = batch["dec_disc_t"].long()
+    r_t = batch["dec_resp_t"].long()
+    ks = batch["dec_kan_select"]
+    k_t = torch.where(ks, batch["dec_target"].long(), -1)
+    res = {}
+    res["turn_action"] = _ce_rows(out["turn_action"], n_t, expand_bits(batch["dec_turn_m"], 5), eps)
+    res["discard"] = _ce_rows(out["discard"], d_t, expand_bits(batch["dec_disc_m"], out["discard"].shape[-1]), eps)
+    res["response"] = _ce_rows(out["response"], r_t, expand_bits(batch["dec_resp_m"], 7), eps)
+    res["kan_select"] = _ce_rows(out["kan_select"], k_t, expand_bits(batch["dec_mask"], out["kan_select"].shape[-1]) & ks[:, None], eps)
+    a = expand_bits(batch["dec_copy_a"], 4)
+    lab = expand_bits(batch["dec_copy_t"], 4)
+    copy_nll, copy_ok = _bce_rows(out["discard_copy"], lab, a)
+    red_nll, _ = _bce_rows(out["discard_copy"][:, :3], lab[:, :3], a[:, :3])
+    tsu_nll, _ = _bce_rows(out["discard_copy"][:, 3:], lab[:, 3:], a[:, 3:])
+    res["discard_copy"] = (copy_nll, copy_ok, copy_nll)
+    ci = batch["dec_call_i"].long()
+    has = ci >= 0
+    logit = out["call_red"].gather(1, ci.clamp(min=0)[:, None])
+    call_nll, call_ok = _bce_rows(logit, batch["dec_call_t"].float()[:, None], has[:, None])
+    res["call_red"] = (call_nll, call_ok, call_nll)
+    return res, {"red": red_nll, "tsumogiri": tsu_nll}
+
+
+def _round_loss(out, batch, cfg, hl, d, cl):
+    """Total = sum_h w_h * (weighted mean loss of head h over its own decisions) + aux terms (plan section 4)."""
+    if cfg.w_q > 0:
+        raise NotImplementedError("round format: Q targets are not defined yet (w_q must be 0 in pretraining)")
+    if not 0.0 <= cfg.label_smoothing < 1.0:
+        raise ValueError(f"loss.label_smoothing must be in [0, 1), got {cfg.label_smoothing!r}")
+    hw = batch["dec_hw"].float()
+    wf = batch["dec_weight"].float().clamp(min=0)
+    heads, parts = round_head_terms(out, batch, cfg.label_smoothing)
+    terms, total = {}, 0.0
+    for i, name in enumerate(HEADS):
+        nll, correct, train = heads[name]
+        w = hw[:, i]
+        pos = w > 0
+        terms[name] = torch.where(pos, nll, 0.0).mul(w).sum() / cl(name)
+        terms[f"acc_{name}"] = (w * (correct & pos)).sum() / cl(name)
+        loss_h = torch.where(pos, train, 0.0).mul(w).sum() / cl(name)
+        if cfg.label_smoothing > 0:
+            terms[f"{name}_smooth"] = loss_h
+        total = total + getattr(cfg, f"w_{name}") * loss_h
+    # joint NLL of the full action under the flat decision weights: sum of the factored log-likelihoods that the old
+    # 46-way policy covers (turn_action + discard + red choice, response, kan select); copy / call_red extras separate
+    flat_nll = sum(torch.where(wf > 0, heads[h][0], 0.0) for h in ("turn_action", "discard", "response", "kan_select"))
+    red = torch.where(wf > 0, parts["red"], 0.0)
+    extra = torch.where(wf > 0, parts["tsumogiri"] + heads["call_red"][0], 0.0)
+    terms["joint_nll"] = ((flat_nll + red) * wf).sum() / cl("joint")
+    terms["joint_nll_full"] = ((flat_nll + red + extra) * wf).sum() / cl("joint")
+    terms["policy"] = total
+    if any(getattr(cfg, k) for k in ("w_next_kind", "w_next_actor", "w_next_tile")) and "next" in out:
+        tk, ta, tt = _next_targets(batch)
+        terms["next_kind"] = _sum_ce(out["next"]["kind"], tk) / cl("next_kind")
+        terms["next_actor"] = _sum_ce(out["next"]["actor"], ta) / cl("next_actor")
+        terms["next_tile"] = _sum_ce(out["next"]["tile"], tt) / cl("next_tile")
+    tenpai = batch["aux_opp_tenpai"].float()
+    terms["tenpai"] = F.binary_cross_entropy_with_logits(out["tenpai"].float(), tenpai, reduction="sum") / cl("tenpai")
+    wb = F.binary_cross_entropy_with_logits(out["waits"].float(), batch["aux_waits"].float(), reduction="none").mean(-1)
+    terms["waits"] = (wb * tenpai).sum() / cl("waits")
+    sh = (batch["aux_shanten"].long() + 1).clamp(0, out["shanten"].shape[-1] - 1)
+    terms["shanten"] = F.cross_entropy(out["shanten"].float(), sh, reduction="sum") / cl("shanten")
+    terms["outcome"] = F.cross_entropy(out["outcome"].float(), batch["aux_outcome"].long(), reduction="sum") / cl("outcome")
+    ntok = batch["attention_mask"].sum()
+    if "lb" in out:
+        terms["lb"], terms["z"] = out["lb"] * ntok / cl("tokens"), out["z"] * ntok / cl("tokens")
+    for k in ("next_kind", "next_actor", "next_tile", "tenpai", "waits", "shanten", "outcome", "lb", "z"):
+        if k in terms and getattr(cfg, f"w_{k}"):
+            total = total + getattr(cfg, f"w_{k}") * terms[k]
+    return total, {k: v.detach() for k, v in terms.items()}, {"heads": {k: (v[0].detach(), v[1]) for k, v in heads.items()}}
+
+
+@torch.no_grad()
+def round_rates(out, batch):
+    """Counts for the riichi / call / pass rates (model vs human) over decisions that offer the choice."""
+    from roboichi.model.model import expand_bits
+    turn_m, resp_m = expand_bits(batch["dec_turn_m"], 5), expand_bits(batch["dec_resp_m"], 7)
+    n_t, r_t = batch["dec_turn_t"].long(), batch["dec_resp_t"].long()
+    tp, rp = out["turn_action"].argmax(-1), out["response"].argmax(-1)
+    riichi = turn_m[:, 1] & (n_t >= 0)
+    n_opts = resp_m.sum(-1)
+    call_legal = resp_m[:, 1:6].any(-1) & (r_t >= 0)
+    multi = (n_opts >= 2) & (r_t >= 0)
+    is_call = lambda x: (x >= 1) & (x <= 5)  # noqa: E731
+    c = lambda m: float(m.sum())  # noqa: E731
+    return {"riichi_n": c(riichi), "riichi_pred": c(riichi & (tp == 1)), "riichi_human": c(riichi & (n_t == 1)),
+            "call_n": c(call_legal), "call_pred": c(call_legal & is_call(rp)), "call_human": c(call_legal & is_call(r_t)),
+            "pass_n": c(multi), "pass_pred": c(multi & (rp == 0)), "pass_human": c(multi & (r_t == 0))}

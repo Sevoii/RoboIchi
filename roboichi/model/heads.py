@@ -38,14 +38,31 @@ class HLGauss(nn.Module):
         return (logits.float().softmax(-1) * self.centers).sum(-1)
 
 
+# Round format policy heads: name -> (logits per decision, Q options per decision).
+# discard_copy: red 5m / 5p / 5s, tsumogiri (a bit each); call_red: one use-red logit per call variant (chi low / mid /
+# high, pon). Their Q heads value (bit, value) pairs.
+ROUND_HEADS = {"turn_action": (5, 5), "discard": (34, 34), "response": (7, 7), "kan_select": (34, 34),
+               "discard_copy": (4, 8), "call_red": (4, 8)}
+
+
 class Heads(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.cfg = cfg
-        self.policy = _mlp(d, d, cfg.n_actions)
-        self.kan_select = _mlp(d, d // 2, cfg.n_tiles)
-        self.q = _mlp(d, d, cfg.n_actions * cfg.q_bins)
+        if cfg.format == "round":
+            self.turn_action = _mlp(d, d, 5)
+            self.discard = _mlp(d, d, cfg.n_tiles)
+            self.response = _mlp(d, d, 7)
+            self.discard_copy = _mlp(d, d // 2, 4)
+            self.call_red = _mlp(d, d // 2, 4)
+            self.kan_select = _mlp(d, d // 2, cfg.n_tiles)
+            # One Q head per policy head (value per option); unused (weight 0) in pretraining.
+            self.q = nn.ModuleDict({k: _mlp(d, d, n_q * cfg.q_bins) for k, (_, n_q) in ROUND_HEADS.items()})
+        else:
+            self.policy = _mlp(d, d, cfg.n_actions)
+            self.kan_select = _mlp(d, d // 2, cfg.n_tiles)
+            self.q = _mlp(d, d, cfg.n_actions * cfg.q_bins)
         self.hl = HLGauss(cfg.q_bins, *cfg.q_range)
         self.aux_tenpai = nn.Linear(d, 3)
         self.aux_waits = nn.Linear(d, 3 * cfg.n_tiles)
@@ -57,9 +74,14 @@ class Heads(nn.Module):
         # Hook: a separate omniscient critic will own the value head; none here.
 
     def decision(self, h, with_q=True):
-        out = {"policy": self.policy(h), "kan_select": self.kan_select(h),
-               "tenpai": self.aux_tenpai(h), "waits": self.aux_waits(h).view(-1, 3, self.cfg.n_tiles),
+        aux = {"tenpai": self.aux_tenpai(h), "waits": self.aux_waits(h).view(-1, 3, self.cfg.n_tiles),
                "shanten": self.aux_shanten(h), "outcome": self.aux_outcome(h)}
+        if self.cfg.format == "round":
+            out = {k: getattr(self, k)(h) for k in ROUND_HEADS} | aux
+            if with_q:
+                out["q_logits"] = {k: self.q[k](h).view(-1, n_q, self.cfg.q_bins) for k, (_, n_q) in ROUND_HEADS.items()}
+            return out
+        out = {"policy": self.policy(h), "kan_select": self.kan_select(h)} | aux
         if with_q:
             out["q_logits"] = self.q(h).view(-1, self.cfg.n_actions, self.cfg.q_bins)
         return out

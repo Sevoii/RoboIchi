@@ -80,6 +80,9 @@ def load_model(checkpoint, device="cpu"):
     """(model in eval mode, ModelConfig, trainer config dict) from a safetensors checkpoint (see docs/checkpoints.md)."""
     resolved, raw = resolve_checkpoint(checkpoint)
     mcfg = model_config_from_json(raw)
+    if mcfg.format != "game":
+        raise NotImplementedError(f"{checkpoint}: model.format={mcfg.format!r}; the arena agent only plays game-format models "
+                                  "so far (round contexts + head -> action conversion via roboichi.model.actions are TODO)")
     sd = ckptio.load_model_weights(resolved)
     sd = {(k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v for k, v in sd.items()}
     model = MahjongModel(mcfg)

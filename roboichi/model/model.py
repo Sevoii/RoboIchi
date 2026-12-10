@@ -20,6 +20,18 @@ def action_mask(batch, n_actions=46, n_tiles=34):
     return bits[:, :n_actions], bits[:, :n_tiles]
 
 
+def expand_bits(x, n):
+    """Signed int storage of n legal-option bits -> bool [..., n]."""
+    bits = torch.arange(n, device=x.device, dtype=torch.int64)
+    return ((x.long().unsqueeze(-1) >> bits) & 1).bool()
+
+
+def _mask_logits(logits, legal):
+    """-inf on illegal options; a row without any legal option (the head does not apply) stays untouched."""
+    legal = legal | ~legal.any(-1, keepdim=True)
+    return logits.float().masked_fill(~legal, NEG)
+
+
 class MahjongModel(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -52,6 +64,18 @@ class MahjongModel(nn.Module):
         h, experts, aux = self.backbone(self.embed(batch), valid, forced_experts)
         dec = h[batch["dec_batch"], batch["dec_pos"]]
         out = self.heads.decision(dec, with_q=with_q)
+        if self.cfg.format == "round":
+            out["turn_action"] = _mask_logits(out["turn_action"], expand_bits(batch["dec_turn_m"], 5))
+            out["discard"] = _mask_logits(out["discard"], expand_bits(batch["dec_disc_m"], self.cfg.n_tiles))
+            out["response"] = _mask_logits(out["response"], expand_bits(batch["dec_resp_m"], 7))
+            kan = expand_bits(batch["dec_mask"], self.cfg.n_tiles) & batch["dec_kan_select"][:, None]
+            out["kan_select"] = _mask_logits(out["kan_select"], kan)
+            out["discard_copy"], out["call_red"] = out["discard_copy"].float(), out["call_red"].float()
+            if next_token:
+                out["next"] = self.heads.next_token(h)
+            if experts is not None:
+                out.update(experts=experts, **aux)
+            return out
         legal, legal_tiles = action_mask(batch, self.cfg.n_actions, self.cfg.n_tiles)
         out["policy"] = out["policy"].float().masked_fill(~legal, NEG)
         out["kan_select"] = out["kan_select"].float().masked_fill(~legal_tiles, NEG)
