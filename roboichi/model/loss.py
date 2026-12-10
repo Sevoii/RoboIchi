@@ -46,6 +46,11 @@ class LossConfig:
     w_kan_select: float = 0.5
     w_discard_copy: float = 0.2
     w_call_red: float = 0.2
+    # Round format: how each head's summed loss is normalised in the training total. "head": by the head's own decision
+    # weight (each head is one full term; rare heads are noisy because their batch counts are small); "decisions": by
+    # the weight of all policy decisions in the batch (every decision counts equally, as in the flat 46-way policy).
+    # Per-head metrics (loss/<head>, acc_<head>) are per-head means in both modes.
+    head_norm: str = "head"
 
 
 def policy_terms_ex(out, batch, eps=0.0):
@@ -251,6 +256,8 @@ def _round_loss(out, batch, cfg, hl, d, cl):
         raise NotImplementedError("round format: Q targets are not defined yet (w_q must be 0 in pretraining)")
     if not 0.0 <= cfg.label_smoothing < 1.0:
         raise ValueError(f"loss.label_smoothing must be in [0, 1), got {cfg.label_smoothing!r}")
+    if cfg.head_norm not in ("head", "decisions"):
+        raise ValueError(f"loss.head_norm must be 'head' or 'decisions', got {cfg.head_norm!r}")
     hw = batch["dec_hw"].float()
     wf = batch["dec_weight"].float().clamp(min=0)
     heads, parts = round_head_terms(out, batch, cfg.label_smoothing)
@@ -261,7 +268,7 @@ def _round_loss(out, batch, cfg, hl, d, cl):
         pos = w > 0
         terms[name] = torch.where(pos, nll, 0.0).mul(w).sum() / cl(name)
         terms[f"acc_{name}"] = (w * (correct & pos)).sum() / cl(name)
-        loss_h = torch.where(pos, train, 0.0).mul(w).sum() / cl(name)
+        loss_h = torch.where(pos, train, 0.0).mul(w).sum() / cl(name if cfg.head_norm == "head" else "joint")
         if cfg.label_smoothing > 0:
             terms[f"{name}_smooth"] = loss_h
         total = total + getattr(cfg, f"w_{name}") * loss_h

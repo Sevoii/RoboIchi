@@ -58,3 +58,4 @@ w_response = 1.0
 w_kan_select = 0.5
 w_discard_copy = 0.2
 w_call_red = 0.2
+# head_norm = "decisions"   # divide each head by all policy decisions, not its own count (round_format_plan.md 12.4)

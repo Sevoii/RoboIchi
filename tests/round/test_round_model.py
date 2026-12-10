@@ -227,6 +227,24 @@ def test_next_token_weight_zero_disables_it_cleanly(batches):
     assert "next_kind" in t_on and float(on) > float(total2)
 
 
+def test_head_norm_decisions_divides_every_head_by_all_decisions(model, batches):
+    """head_norm="decisions": each head's weighted sum is divided by the batch's total decision weight, so the policy
+    term is sum_h w_h * head_mean_h * (head weight / all decisions); per-head metrics stay per-head means."""
+    b = batches[0]
+    out = model(b, next_token=False)
+    base = dict(w_next_kind=0, w_next_actor=0, w_next_tile=0)
+    _, th, _ = pretrain_loss(out, b, LossConfig(**base), model.heads.hl)
+    total, td, _ = pretrain_loss(out, b, LossConfig(head_norm="decisions", **base), model.heads.hl)
+    d = denominators(b)
+    want = sum(getattr(LossConfig(), f"w_{h}") * float(th[h]) * d[h] / d["joint"] for h in A.HEADS)
+    assert abs(float(td["policy"]) - want) < 1e-4
+    assert float(td["policy"]) < float(th["policy"])
+    for h in A.HEADS:
+        assert float(td[h]) == float(th[h]) and float(td[f"acc_{h}"]) == float(th[f"acc_{h}"])
+    with pytest.raises(ValueError, match="head_norm"):
+        pretrain_loss(out, b, LossConfig(head_norm="nope", **base), model.heads.hl)
+
+
 def test_label_smoothing_and_q_guard(model, batches):
     b = batches[0]
     out = model(b, next_token=False)
