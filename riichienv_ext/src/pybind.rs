@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::codec;
 use crate::events::{self, EventEncoder, EventRow, EventTable, KyokuRow, OutcomeRow};
 use crate::shanten;
-use crate::tokenizer::{self, ActionIn, Aux, Config, Tokenizer as CoreTokenizer, View, NONE, NUM_F};
+use crate::tokenizer::{self, ActionIn, Aux, Config, Format, Tokenizer as CoreTokenizer, View, NONE, NUM_F};
 use crate::tokseq::{self, DecRow, GameTables, OutOpts, Output};
 
 fn action_type_from_int(v: i32) -> PyResult<ActionType> {
@@ -375,6 +375,12 @@ pub(crate) fn output_to_dict<'py>(py: Python<'py>, o: Output, aux: bool) -> PyRe
         d.set_item("aux_shanten", PyArray1::from_vec(py, o.aux_shanten))?;
         d.set_item("aux_outcome", PyArray1::from_vec(py, o.aux_outcome))?;
     }
+    if o.round_format {
+        d.set_item("cat", PyArray1::from_vec(py, o.cat).reshape([l, tokenizer::CAT_N])?)?;
+        d.set_item("round_offsets", PyArray1::from_vec(py, o.round_offsets))?;
+        d.set_item("dec_round", PyArray1::from_vec(py, o.dec_round))?;
+        d.set_item("ryuuiisou", PyArray1::from_vec(py, o.ryuuiisou))?;
+    }
     d.set_item("n_dropped_rounds", PyArray1::from_vec(py, vec![o.dropped_rounds as i64]))?;
     d.set_item("pos_shift", PyArray1::from_vec(py, vec![o.pos_shift as i64]))?;
     Ok(d)
@@ -413,13 +419,44 @@ pub(crate) fn parse_perm(p: Option<&Bound<'_, PyAny>>, rng: &mut u64) -> PyResul
     Ok(Some([v[0], v[1], v[2]]))
 }
 
-fn make_cfg(seat: Option<u8>, omniscient: bool, aux: bool, rule_flags: u16) -> PyResult<Config> {
+/// `dragon_rot`: None / 0 / 1 / 2 / "random" (white -> green -> red applied that many times).
+pub(crate) fn parse_rot(p: Option<&Bound<'_, PyAny>>, rng: &mut u64) -> PyResult<u8> {
+    let Some(p) = p else { return Ok(0) };
+    if p.is_none() {
+        return Ok(0);
+    }
+    if let Ok(s) = p.extract::<String>() {
+        if s == "random" {
+            return Ok((splitmix(rng) % 3) as u8);
+        }
+        return Err(PyValueError::new_err("dragon_rot must be None, 'random', 0, 1 or 2"));
+    }
+    let v: i64 = p.extract()?;
+    if !(0..3).contains(&v) {
+        return Err(PyValueError::new_err("dragon_rot must be None, 'random', 0, 1 or 2"));
+    }
+    Ok(v as u8)
+}
+
+pub(crate) fn parse_format(f: &str) -> PyResult<Format> {
+    match f {
+        "game" => Ok(Format::Game),
+        "round" => Ok(Format::Round),
+        _ => Err(PyValueError::new_err("format must be 'game' or 'round'")),
+    }
+}
+
+fn make_cfg(seat: Option<u8>, omniscient: bool, aux: bool, rule_flags: u16, format: Format, tonpuusen: bool) -> PyResult<Config> {
+    if omniscient && format == Format::Round {
+        // TODO(critic): the omniscient round format (absolute seats, a value per seat) is later work
+        return Err(PyValueError::new_err("format='round' has no omniscient view yet"));
+    }
     let view = match (omniscient, seat) {
         (true, _) => View::Omni,
         (false, Some(s)) if s < 4 => View::Player(s),
         _ => return Err(PyValueError::new_err("give seat=0..3, or omniscient=True")),
     };
-    Ok(Config { view, aux, rule_flags })
+    Ok(Config { view, aux, rule_flags, format, tonpuusen })
 }
 
 /// Tokenize one game for one view.
@@ -429,7 +466,8 @@ fn make_cfg(seat: Option<u8>, omniscient: bool, aux: bool, rule_flags: u16) -> P
 /// Returns a dict of numpy arrays (see README).
 #[pyfunction]
 #[pyo3(signature = (game, seat=None, omniscient=false, aux=false, suit_perm=None, drop_rounds=0,
-                    history_dropout=0.0, max_len=2048, seed=None, extra_weights=None, rule_flags=0))]
+                    history_dropout=0.0, max_len=2048, seed=None, extra_weights=None, rule_flags=0,
+                    format="game", dragon_rot=None, tonpuusen=false))]
 #[allow(clippy::too_many_arguments)]
 fn tokenize_game<'py>(
     py: Python<'py>,
@@ -444,8 +482,15 @@ fn tokenize_game<'py>(
     seed: Option<u64>,
     extra_weights: Option<&Bound<'py, PyAny>>,
     rule_flags: u16,
+    format: &str,
+    dragon_rot: Option<&Bound<'py, PyAny>>,
+    tonpuusen: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let cfg = make_cfg(seat, omniscient, aux && !omniscient, rule_flags)?;
+    let format = parse_format(format)?;
+    if format == Format::Round && (drop_rounds > 0 || history_dropout > 0.0) {
+        return Err(PyValueError::new_err("format='round' has no history: drop_rounds / history_dropout must be 0"));
+    }
+    let cfg = make_cfg(seat, omniscient, aux && !omniscient, rule_flags, format, tonpuusen)?;
     let t = read_tables(py, game)?;
     let ew: Option<Vec<u8>> = match extra_weights {
         Some(w) if !w.is_none() => Some(flat::<u8>(py, w, "uint8")?.as_slice()?.to_vec()),
@@ -460,12 +505,13 @@ fn tokenize_game<'py>(
     let tk = py.detach(|| tokseq::tokenize_game(cfg.clone(), &tg, &t.decs, ew.as_deref())).map_err(tok_err)?;
     let mut rng = seed.unwrap_or(0x1234_5678_9ABC_DEF0);
     let perm = parse_perm(suit_perm, &mut rng)?;
+    let rot = parse_rot(dragon_rot, &mut rng)?;
     let mut drop = drop_rounds;
     let nr = tk.round_starts.len();
     if history_dropout > 0.0 && nr > 1 && (splitmix(&mut rng) >> 11) as f64 / (1u64 << 53) as f64 <= history_dropout {
         drop = drop.max(1 + (splitmix(&mut rng) % (nr as u64 - 1)) as usize);
     }
-    let opts = OutOpts { drop_rounds: drop, max_len, suit_perm: perm };
+    let opts = OutOpts { drop_rounds: drop, max_len, suit_perm: perm, dragon_rot: rot };
     let out = py.detach(|| tokseq::build_output(&tk, &opts));
     output_to_dict(py, out, cfg.aux)
 }
@@ -536,10 +582,11 @@ fn outcome_from_dict(d: &Bound<'_, PyDict>) -> PyResult<OutcomeRow> {
 #[pymethods]
 impl PyTokenizer {
     #[new]
-    #[pyo3(signature = (seat=None, omniscient=false, aux=false, rule_flags=0))]
-    fn new(seat: Option<u8>, omniscient: bool, aux: bool, rule_flags: u16) -> PyResult<Self> {
+    #[pyo3(signature = (seat=None, omniscient=false, aux=false, rule_flags=0, format="game", tonpuusen=false))]
+    fn new(seat: Option<u8>, omniscient: bool, aux: bool, rule_flags: u16, format: &str, tonpuusen: bool) -> PyResult<Self> {
         let aux = aux && !omniscient;
-        Ok(Self { tk: CoreTokenizer::new(make_cfg(seat, omniscient, aux, rule_flags)?), enc: EventEncoder::new(None), aux })
+        let cfg = make_cfg(seat, omniscient, aux, rule_flags, parse_format(format)?, tonpuusen)?;
+        Ok(Self { tk: CoreTokenizer::new(cfg), enc: EventEncoder::new(None), aux })
     }
 
     /// Push one event row. `kyoku` (dict: bakaze, kyoku, honba, kyotaku, oya, dora_marker, scores, tehais) is
@@ -615,7 +662,7 @@ impl PyTokenizer {
     }
 
     /// Current sequence as a dict of numpy arrays (same layout as `tokenize_game`).
-    #[pyo3(signature = (drop_rounds=0, max_len=2048, suit_perm=None, seed=None))]
+    #[pyo3(signature = (drop_rounds=0, max_len=2048, suit_perm=None, seed=None, dragon_rot=None))]
     fn tokens<'py>(
         &self,
         py: Python<'py>,
@@ -623,10 +670,12 @@ impl PyTokenizer {
         max_len: usize,
         suit_perm: Option<&Bound<'py, PyAny>>,
         seed: Option<u64>,
+        dragon_rot: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let mut rng = seed.unwrap_or(1);
         let perm = parse_perm(suit_perm, &mut rng)?;
-        let out = tokseq::build_output(&self.tk, &OutOpts { drop_rounds, max_len, suit_perm: perm });
+        let rot = parse_rot(dragon_rot, &mut rng)?;
+        let out = tokseq::build_output(&self.tk, &OutOpts { drop_rounds, max_len, suit_perm: perm, dragon_rot: rot });
         output_to_dict(py, out, self.aux)
     }
 
@@ -675,6 +724,38 @@ fn perm_mask(m: u64, perm: [u8; 3]) -> u64 {
     tokseq::perm_mask(m, &perm)
 }
 
+/// Rotate the dragons (white 31 -> green 32 -> red 33) of a Tile37 id `rot` times.
+#[pyfunction]
+fn rot_tile(t: u8, rot: u8) -> u8 {
+    tokseq::rot_tile(t, rot)
+}
+
+/// Rotate the dragon bits (31-33) of a u64 mask `rot` times.
+#[pyfunction]
+fn rot_mask(m: u64, rot: u8) -> u64 {
+    tokseq::rot_mask(m, rot)
+}
+
+/// What-it-takes ladder class (0-10, see `docs/plans/round_format_plan.md` 2.2) of `winner` passing `victim`.
+/// `case`: 0 = ron off the victim, 1 = ron off another player, 2 = tsumo. Seats are absolute.
+#[pyfunction]
+#[pyo3(signature = (scores, dealer, first_dealer, honba, kyotaku, winner, victim, case))]
+#[allow(clippy::too_many_arguments)]
+fn ladder_class(scores: [i32; 4], dealer: u8, first_dealer: u8, honba: i32, kyotaku: i32, winner: u8, victim: u8, case: u8) -> PyResult<u8> {
+    use crate::ladder::{self, WinCase};
+    if winner > 3 || victim > 3 || winner == victim || dealer > 3 || first_dealer > 3 {
+        return Err(PyValueError::new_err("bad seats"));
+    }
+    let case = match case {
+        0 => WinCase::RonOffVictim,
+        1 => WinCase::RonOffOther,
+        2 => WinCase::Tsumo,
+        _ => return Err(PyValueError::new_err("case must be 0, 1 or 2")),
+    };
+    let t = ladder::Table { scores, dealer, first_dealer, honba, kyotaku };
+    Ok(ladder::ladder_class(&t, winner as usize, victim as usize, case))
+}
+
 #[pymodule]
 fn riichienv_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tile136_to_37, m)?)?;
@@ -691,9 +772,14 @@ fn riichienv_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dora_of, m)?)?;
     m.add_function(wrap_pyfunction!(perm_tile, m)?)?;
     m.add_function(wrap_pyfunction!(perm_mask, m)?)?;
+    m.add_function(wrap_pyfunction!(rot_tile, m)?)?;
+    m.add_function(wrap_pyfunction!(rot_mask, m)?)?;
+    m.add_function(wrap_pyfunction!(ladder_class, m)?)?;
     m.add_class::<PyTokenizer>()?;
     m.add("NUM_FEATURES", NUM_F)?;
     m.add("HAND_SIZE", tokenizer::HAND_N)?;
+    m.add("CAT_SIZE", tokenizer::CAT_N)?;
+    m.add("FLAG_UPDATE", tokenizer::flag::UPDATE)?;
     let kinds = PyDict::new(m.py());
     for (n, v) in [
         ("GAME_START", tokenizer::kind::GAME_START), ("ROUND_START", tokenizer::kind::ROUND_START),
@@ -706,6 +792,7 @@ fn riichienv_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("ACT_PON", tokenizer::kind::ACT_PON), ("ACT_KAN", tokenizer::kind::ACT_KAN),
         ("ACT_KAN_SELECT", tokenizer::kind::ACT_KAN_SELECT), ("ACT_AGARI", tokenizer::kind::ACT_AGARI),
         ("ACT_RYUKYOKU", tokenizer::kind::ACT_RYUKYOKU), ("ACT_PASS", tokenizer::kind::ACT_PASS),
+        ("SEAT", tokenizer::kind::SEAT),
     ] {
         kinds.set_item(n, v)?;
     }

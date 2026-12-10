@@ -8,7 +8,7 @@ use pyo3::types::PyDict;
 
 use crate::events::{EventRow, KyokuRow, OutcomeRow};
 use crate::live::{Live, PollIn};
-use crate::pybind::{output_to_dict, parse_perm};
+use crate::pybind::{output_to_dict, parse_format, parse_perm, parse_rot};
 use crate::tokseq::{OutOpts, build_output};
 
 fn err(e: crate::tokenizer::TokError) -> PyErr {
@@ -35,9 +35,9 @@ struct PyLive {
 #[pymethods]
 impl PyLive {
     #[new]
-    #[pyo3(signature = (n_games, aux=false, rule_flags=0))]
-    fn new(n_games: usize, aux: bool, rule_flags: u16) -> Self {
-        PyLive { live: Live::new(n_games, aux, rule_flags) }
+    #[pyo3(signature = (n_games, aux=false, rule_flags=0, format="game"))]
+    fn new(n_games: usize, aux: bool, rule_flags: u16, format: &str) -> PyResult<Self> {
+        Ok(PyLive { live: Live::with_format(n_games, aux, rule_flags, parse_format(format)?) })
     }
 
     /// Consume `VecEnv.poll(omniscient=True)`; returns `int32[n_decisions]`, the position (token index in the full
@@ -147,7 +147,7 @@ impl PyLive {
     /// Current sequence of (game, seat) (`seat=None`: omniscient) as in `tokenize_game`, plus `pos_shift`
     /// (`position in the output = position from observe() - pos_shift`). While a kan-select decision of that seat
     /// is open the sequence ends with the tentative ACT_KAN.
-    #[pyo3(signature = (game, seat=None, drop_rounds=0, max_len=2048, suit_perm=None, seed=None))]
+    #[pyo3(signature = (game, seat=None, drop_rounds=0, max_len=2048, suit_perm=None, seed=None, dragon_rot=None))]
     fn tokens<'py>(
         &self,
         py: Python<'py>,
@@ -157,11 +157,13 @@ impl PyLive {
         max_len: usize,
         suit_perm: Option<&Bound<'py, PyAny>>,
         seed: Option<u64>,
+        dragon_rot: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let tk = self.live.tokenizer(game, seat).map_err(err)?;
         let mut rng = seed.unwrap_or(1);
         let perm = parse_perm(suit_perm, &mut rng)?;
-        let out = build_output(tk, &OutOpts { drop_rounds, max_len, suit_perm: perm });
+        let rot = parse_rot(dragon_rot, &mut rng)?;
+        let out = build_output(tk, &OutOpts { drop_rounds, max_len, suit_perm: perm, dragon_rot: rot });
         output_to_dict(py, out, tk.config().aux)
     }
 

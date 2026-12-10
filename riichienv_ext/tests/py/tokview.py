@@ -6,13 +6,13 @@ import numpy as np
 
 KIND_NAMES = ["GAME_START", "ROUND_START", "DORA", "ROUND_END", "REVEAL", "URA", "GAME_END", "SELF_DRAW", "OPP_TURN",
               "OPP_DRAW", "OPP_CALL", "RIICHI_ACCEPTED", "ACT_DISCARD", "ACT_RIICHI", "ACT_CHI", "ACT_PON", "ACT_KAN",
-              "ACT_KAN_SELECT", "ACT_AGARI", "ACT_RYUKYOKU", "ACT_PASS"]
+              "ACT_KAN_SELECT", "ACT_AGARI", "ACT_RYUKYOKU", "ACT_PASS", "SEAT"]
 KIND = {n: i for i, n in enumerate(KIND_NAMES)}
 OUTCOME = ["tsumo", "ron", "exhaustive", "nagashi", "kyuushu", "suufon", "suucha", "suukaikan", "sanchahou"]
 CALL = ["chi", "pon", "daiminkan", "kakan", "ankan"]
 TILE_NAMES = [f"{n}{s}" for s in "mps" for n in range(1, 10)] + list("ESWNPFC") + ["0m", "0p", "0s"]
 FLAG_NAMES = [(1, "tsumogiri"), (2, "riichi"), (4, "rinshan"), (8, "last"), (16, "chankan"), (32, "trunc"),
-              (64, "aftercall"), (128, "omni")]
+              (64, "aftercall"), (128, "omni"), (1 << 13, "update")]
 
 
 def tn(t) -> str:

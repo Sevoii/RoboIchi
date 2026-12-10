@@ -83,11 +83,13 @@ pub struct OutOpts {
     pub max_len: usize,
     /// suit permutation (`perm[old_suit] = new_suit`), `None` = identity
     pub suit_perm: Option<[u8; 3]>,
+    /// dragon rotation: white -> green -> red applied `dragon_rot % 3` times (0 = identity)
+    pub dragon_rot: u8,
 }
 
 impl Default for OutOpts {
     fn default() -> Self {
-        OutOpts { drop_rounds: 0, max_len: 2048, suit_perm: None }
+        OutOpts { drop_rounds: 0, max_len: 2048, suit_perm: None, dragon_rot: 0 }
     }
 }
 
@@ -108,6 +110,15 @@ pub struct Output {
     pub numeric: Vec<u16>, // [L,NUM_F] f16 bits
     pub hand: Vec<u8>,    // [L,37]
     pub reveal: Vec<u8>,  // [L,37]
+    /// round format only (otherwise empty): per-token categoricals `[L, CAT_N]`
+    pub cat: Vec<u8>,
+    /// round format only: token start of every round plus the final length (`R + 1` entries)
+    pub round_offsets: Vec<u32>,
+    /// round format only: round index of every decision
+    pub dec_round: Vec<u32>,
+    /// round format only: per round, won with ryuuiisou
+    pub ryuuiisou: Vec<bool>,
+    pub round_format: bool,
     pub hands4: Option<Vec<u8>>, // [L,4,37] omniscient only
     pub dec_pos: Vec<u16>,
     pub dec_target: Vec<u8>,
@@ -157,6 +168,46 @@ pub fn perm_mask(m: u64, p: &[u8; 3]) -> u64 {
     out
 }
 
+/// Rotate the dragons white (31) -> green (32) -> red (33) -> white, `rot` times.
+#[inline]
+pub fn rot_tile(t: u8, rot: u8) -> u8 {
+    match t {
+        31..=33 => 31 + (t - 31 + rot % 3) % 3,
+        _ => t,
+    }
+}
+
+fn rot_hand(h: &mut [u8], rot: u8) {
+    let src = [h[31], h[32], h[33]];
+    for i in 0..3 {
+        h[31 + (i + rot as usize % 3) % 3] = src[i];
+    }
+}
+
+/// Rotate the dragon bits (31-33) of a u64 mask.
+pub fn rot_mask(m: u64, rot: u8) -> u64 {
+    let mut out = m & !(7u64 << 31);
+    for i in 0..3u64 {
+        out |= ((m >> (31 + i)) & 1) << (31 + (i + rot as u64 % 3) % 3);
+    }
+    out
+}
+
+/// Suit permutation followed by dragon rotation.
+#[inline]
+pub fn aug_tile(t: u8, p: &[u8; 3], rot: u8) -> u8 {
+    rot_tile(perm_tile(t, p), rot)
+}
+
+fn aug_hand(h: &[u8], p: &[u8; 3], rot: u8, out: &mut [u8]) {
+    perm_hand(h, p, out);
+    rot_hand(out, rot);
+}
+
+pub fn aug_mask(m: u64, p: &[u8; 3], rot: u8) -> u64 {
+    rot_mask(perm_mask(m, p), rot)
+}
+
 pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
     let toks = &tk.toks;
     let n_all = toks.len();
@@ -164,7 +215,8 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
     // choose the first retained round
     let rs = &tk.round_starts;
     let mut r0 = 0usize;
-    if !rs.is_empty() {
+    let round_fmt = tk.config().format == Format::Round;
+    if !rs.is_empty() && !round_fmt {
         r0 = o.drop_rounds.min(rs.len() - 1);
         // earliest rounds are dropped until the framed sequence fits (the last round is always kept)
         while r0 + 1 < rs.len() && (if r0 == 0 { n_all } else { 1 + n_all - rs[r0] }) > o.max_len {
@@ -186,7 +238,8 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
     let mut h4 = if omni { Some(vec![0u8; l * 4 * HAND_N]) } else { None };
     let id = [0u8, 1, 2];
     let p = o.suit_perm.unwrap_or(id);
-    let ident = o.suit_perm.is_none();
+    let rot = o.dragon_rot % 3;
+    let ident = o.suit_perm.is_none() && rot == 0;
     for (j, &i) in idx.iter().enumerate() {
         let t = &toks[i];
         out.kind.push(t.kind);
@@ -200,6 +253,9 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
             fl |= flag::TRUNCATED;
         }
         out.flags.push(fl);
+        if round_fmt {
+            out.cat.extend_from_slice(&t.cat);
+        }
         out.numeric.extend_from_slice(&t.numeric);
         if ident {
             out.tile.push(t.tile);
@@ -208,11 +264,11 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
             out.hand[j * HAND_N..(j + 1) * HAND_N].copy_from_slice(&t.hand);
             out.reveal[j * HAND_N..(j + 1) * HAND_N].copy_from_slice(&t.reveal);
         } else {
-            out.tile.push(perm_tile(t.tile, &p));
-            out.tile2.push(perm_tile(t.tile2, &p));
-            out.meld.extend(t.meld.iter().map(|&m| perm_tile(m, &p)));
-            perm_hand(&t.hand, &p, &mut out.hand[j * HAND_N..(j + 1) * HAND_N]);
-            perm_hand(&t.reveal, &p, &mut out.reveal[j * HAND_N..(j + 1) * HAND_N]);
+            out.tile.push(aug_tile(t.tile, &p, rot));
+            out.tile2.push(aug_tile(t.tile2, &p, rot));
+            out.meld.extend(t.meld.iter().map(|&m| aug_tile(m, &p, rot)));
+            aug_hand(&t.hand, &p, rot, &mut out.hand[j * HAND_N..(j + 1) * HAND_N]);
+            aug_hand(&t.reveal, &p, rot, &mut out.reveal[j * HAND_N..(j + 1) * HAND_N]);
         }
         if let Some(h4) = h4.as_mut() {
             let src = &tk.hands4[i];
@@ -221,7 +277,7 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
                 if ident {
                     h4[a..a + HAND_N].copy_from_slice(&src[s * HAND_N..(s + 1) * HAND_N]);
                 } else {
-                    perm_hand(&src[s * HAND_N..(s + 1) * HAND_N], &p, &mut h4[a..a + HAND_N]);
+                    aug_hand(&src[s * HAND_N..(s + 1) * HAND_N], &p, rot, &mut h4[a..a + HAND_N]);
                 }
             }
         }
@@ -236,16 +292,19 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
         }
         let np = if truncated { pos - start + 1 } else { pos };
         out.dec_pos.push(np as u16);
-        let tgt = if ident || d.target > 36 { d.target } else { perm_tile(d.target, &p) };
+        let tgt = if ident || d.target > 36 { d.target } else { aug_tile(d.target, &p, rot) };
         out.dec_target.push(tgt);
-        out.dec_mask.push(if ident { d.mask } else { perm_mask(d.mask, &p) });
+        out.dec_mask.push(if ident { d.mask } else { aug_mask(d.mask, &p, rot) });
+        if round_fmt {
+            out.dec_round.push((tk.round_starts.partition_point(|&s| s <= pos) - 1) as u32);
+        }
         out.dec_kan_select.push(d.kan_select);
         out.dec_class.push(d.class);
         out.dec_weight.push(f16_bits(d.weight as f32));
         if aux {
             out.aux_opp_tenpai.extend_from_slice(&d.opp_tenpai);
             for k in 0..3 {
-                let w = if ident { d.waits[k] } else { perm_mask(d.waits[k], &p) };
+                let w = if ident { d.waits[k] } else { aug_mask(d.waits[k], &p, rot) };
                 for t in 0..34 {
                     out.aux_waits.push((w >> t & 1) as u8);
                 }
@@ -253,6 +312,12 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
             out.aux_shanten.push(d.shanten);
             out.aux_outcome.push(d.outcome);
         }
+    }
+    if round_fmt {
+        out.round_format = true;
+        out.round_offsets = tk.round_starts.iter().map(|&s| s as u32).collect();
+        out.round_offsets.push(n_all as u32);
+        out.ryuuiisou = tk.ryuuiisou.clone();
     }
     out
 }

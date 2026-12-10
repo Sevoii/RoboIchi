@@ -12,6 +12,7 @@
 
 use crate::codec::tile37_type;
 use crate::events::*;
+use crate::ladder::{self, WinCase};
 use crate::shanten;
 use std::fmt;
 
@@ -20,6 +21,8 @@ pub const NONE: u8 = 255;
 pub const NUM_F: usize = 28;
 /// Hand vector length: 34 type counts (red fives included) + 3 red-five flags.
 pub const HAND_N: usize = 37;
+/// Width of the per-token categorical array `cat` (round format).
+pub const CAT_N: usize = 10;
 
 /// Token kinds.
 pub mod kind {
@@ -44,7 +47,9 @@ pub mod kind {
     pub const ACT_AGARI: u8 = 18;
     pub const ACT_RYUKYOKU: u8 = 19;
     pub const ACT_PASS: u8 = 20;
-    pub const COUNT: u8 = 21;
+    /// round format only: one of the 4 per-seat tokens after `ROUND_START` (and after each `RIICHI_ACCEPTED`)
+    pub const SEAT: u8 = 21;
+    pub const COUNT: u8 = 22;
 }
 
 /// Decision class bitfield.
@@ -76,6 +81,9 @@ pub mod flag {
     pub const WINNER: u16 = 1 << 12;
     /// bits 12..15 of GAME_START carry the caller's rule flags (`Config::rule_flags`, masked to 0xE000)
     pub const RULE_MASK: u16 = 0xE000;
+    /// round format: SEAT token refreshed after a `RIICHI_ACCEPTED` (bit 13; the rule bits only live on
+    /// `GAME_START`, which the round format does not have)
+    pub const UPDATE: u16 = 1 << 13;
 }
 
 /// `sub` values: ROUND_END outcome kind, ACT_CHI chi type, OPP_CALL call type.
@@ -144,6 +152,8 @@ pub struct Token {
     pub numeric: [u16; NUM_F],
     pub hand: [u8; HAND_N],
     pub reveal: [u8; HAND_N],
+    /// per-kind small categoricals (round format only, see [`cat`]); 255 = unused
+    pub cat: [u8; CAT_N],
 }
 
 impl Token {
@@ -162,6 +172,7 @@ impl Token {
             numeric: [0; NUM_F],
             hand: [0; HAND_N],
             reveal: [0; HAND_N],
+            cat: [NONE; CAT_N],
         }
     }
 }
@@ -179,6 +190,30 @@ pub mod nf {
     pub const DORA: usize = 19;
     pub const AKA: usize = 20;
     pub const RANKS: usize = 21; // 4
+    /// SEAT token (round format): that seat's absolute score / 1e5
+    pub const SEAT_SCORE: usize = 25;
+    /// SEAT token (round format): (that seat's score - ours) / 1e5, signed; 0 on our own token
+    pub const SEAT_GAP: usize = 26;
+}
+
+/// `cat` slot meanings (round format). Unused slots are 255.
+pub mod cat {
+    // ROUND_START
+    pub const HONBA: usize = 0; // 0-8 (8 = 8+)
+    pub const KYOTAKU: usize = 1; // 0-8 (8 = 8+); also slot 0 of RIICHI_ACCEPTED
+    pub const END_COND: usize = 2; // 0 not last, 1 all-last, 2 extension (West), 3 final extension round
+    pub const DEALER_LEADING: usize = 3; // all-last and the dealer is ranked first
+    pub const TONPUUSEN: usize = 4; // 0 hanchan, 1 tonpuusen
+    pub const AKA: usize = 5; // red fives on (always 1)
+    // SEAT
+    pub const WIND: usize = 0; // seat wind 0-3 (E S W N)
+    pub const DEALER: usize = 1;
+    pub const FIRST_DEALER: usize = 2;
+    pub const RANK: usize = 3; // 0-3 (rank 1-4)
+    pub const WE_PASS: usize = 4; // 3 slots: ron off them, ron off another player, tsumo (ladder classes 0-10)
+    pub const THEY_PASS: usize = 7; // 3 slots: they ron off us, ron off another player, tsumo
+    // RIICHI_ACCEPTED
+    pub const KYOTAKU_AFTER: usize = 0;
 }
 
 /// f32 -> IEEE half bits (round to nearest even).
@@ -339,6 +374,16 @@ pub enum View {
     Omni,
 }
 
+/// Output format of a [`Tokenizer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Format {
+    /// whole-game sequence (`docs/plans/tokenizer_plan.md`), the format of all trained checkpoints
+    #[default]
+    Game,
+    /// one `ROUND_START, SEAT x4, DORA, ...` block per round (`docs/plans/round_format_plan.md`); player views only
+    Round,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub view: View,
@@ -346,14 +391,20 @@ pub struct Config {
     pub aux: bool,
     /// caller-defined rule flags, copied (masked with `flag::RULE_MASK`) into GAME_START.flags
     pub rule_flags: u16,
+    pub format: Format,
+    /// round format: the game is a tonpuusen (East-only) game (changes the game-end condition / constants)
+    pub tonpuusen: bool,
 }
 
 impl Config {
     pub fn player(seat: u8) -> Self {
-        Config { view: View::Player(seat), aux: false, rule_flags: 0 }
+        Config { view: View::Player(seat), aux: false, rule_flags: 0, format: Format::Game, tonpuusen: false }
     }
     pub fn omni() -> Self {
-        Config { view: View::Omni, aux: false, rule_flags: 0 }
+        Config { view: View::Omni, aux: false, rule_flags: 0, format: Format::Game, tonpuusen: false }
+    }
+    pub fn round(seat: u8) -> Self {
+        Config { format: Format::Round, ..Config::player(seat) }
     }
 }
 
@@ -461,6 +512,8 @@ struct Round {
     kyoku: u8,
     honba: u8,
     oya: u8,
+    /// seat that was East in the first round (derived from this round's dealer and number)
+    first_dealer: u8,
     round_idx: u8,
     hands: Vec<[u8; HAND_N]>,
     melds: [Vec<Meld>; 4],
@@ -504,6 +557,8 @@ pub struct Tokenizer {
     pub decs: Vec<Dec>,
     /// token index of every ROUND_START
     pub round_starts: Vec<usize>,
+    /// per round: it was won (by anyone) with ryuuiisou, judged from the winning hand (round format filter)
+    pub ryuuiisou: Vec<bool>,
     r: Round,
     scores: [i32; 4],
     kyotaku: i32,
@@ -525,6 +580,7 @@ impl Tokenizer {
             hands4: Vec::new(),
             decs: Vec::new(),
             round_starts: Vec::new(),
+            ryuuiisou: Vec::new(),
             r: Round::default(),
             scores: [0; 4],
             kyotaku: 0,
@@ -591,6 +647,59 @@ impl Tokenizer {
             out[i] = r;
         }
         out
+    }
+
+    /// ranks (0 = first) with ties broken by first-dealer seat order
+    fn ranks_fd(&self, scores: &[i32; 4]) -> [u8; 4] {
+        let fd = self.r.first_dealer as usize;
+        let mut out = [0u8; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                if scores[j] > scores[i] || (scores[j] == scores[i] && (j + 4 - fd) % 4 < (i + 4 - fd) % 4) {
+                    out[i] += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn round_fmt(&self) -> bool {
+        self.cfg.format == Format::Round
+    }
+
+    /// Round format: the 4 SEAT tokens (view order: self, right, across, left) from the current standings.
+    fn emit_seats(&mut self, update: bool) {
+        let me = self.me().unwrap_or(0) as usize;
+        let ranks = self.ranks_fd(&self.scores);
+        let table = ladder::Table {
+            scores: self.scores,
+            dealer: self.r.oya,
+            first_dealer: self.r.first_dealer,
+            honba: self.r.honba as i32,
+            kyotaku: self.kyotaku,
+        };
+        for i in 0..4 {
+            let o = self.abs_of(i);
+            let mut t = Token::new(kind::SEAT);
+            t.actor = i as u8;
+            if update {
+                t.flags |= flag::UPDATE;
+            }
+            t.cat[cat::WIND] = ((o + 4 - self.r.oya as usize) % 4) as u8;
+            t.cat[cat::DEALER] = (o == self.r.oya as usize) as u8;
+            t.cat[cat::FIRST_DEALER] = (o == self.r.first_dealer as usize) as u8;
+            t.cat[cat::RANK] = ranks[o];
+            if i > 0 {
+                for (c, case) in [WinCase::RonOffVictim, WinCase::RonOffOther, WinCase::Tsumo].into_iter().enumerate() {
+                    t.cat[cat::WE_PASS + c] = ladder::ladder_class(&table, me, o, case);
+                    t.cat[cat::THEY_PASS + c] = ladder::ladder_class(&table, o, me, case);
+                }
+            }
+            let mut n = [0f32; NUM_F];
+            n[nf::SEAT_SCORE] = self.scores[o] as f32 / 1e5;
+            n[nf::SEAT_GAP] = (self.scores[o] - self.scores[me]) as f32 / 1e5;
+            self.push_tok(t, Some(n));
+        }
     }
 
     fn dora_counts(&self, seat: u8) -> (u32, u32) {
@@ -660,7 +769,9 @@ impl Tokenizer {
         }
         match self.cfg.view {
             View::Player(s) => {
-                if t.kind != kind::GAME_START {
+                let no_hand = t.kind == kind::GAME_START
+                    || (self.round_fmt() && (t.kind == kind::ROUND_START || t.kind == kind::SEAT));
+                if !no_hand {
                     t.hand = self.r.hands[s as usize];
                 }
             }
@@ -735,7 +846,7 @@ impl Tokenizer {
             }
         }
         match ty {
-            EV_START_GAME => self.on_start_game(),
+            EV_START_GAME => self.on_start_game()?,
             EV_START_KYOKU => {
                 let Aux::Kyoku(k) = aux else { return err("start_kyoku needs a kyoku row") };
                 self.on_start_kyoku(k)?;
@@ -784,8 +895,15 @@ impl Tokenizer {
         }
     }
 
-    fn on_start_game(&mut self) {
+    fn on_start_game(&mut self) -> Res {
         self.started = true;
+        if self.round_fmt() {
+            if self.omni() {
+                // TODO(critic): the omniscient round format (absolute seats, a value per seat) is later work
+                return err("the round format has no omniscient view yet");
+            }
+            return Ok(()); // no GAME_START token
+        }
         let mut t = Token::new(kind::GAME_START);
         match self.cfg.view {
             View::Player(s) => t.actor = s,
@@ -793,6 +911,7 @@ impl Tokenizer {
         }
         t.flags |= self.cfg.rule_flags & flag::RULE_MASK;
         self.push_tok(t, None);
+        Ok(())
     }
 
     fn on_start_kyoku(&mut self, k: &KyokuRow) -> Res {
@@ -804,6 +923,7 @@ impl Tokenizer {
         r.kyoku = k.kyoku;
         r.honba = k.honba;
         r.oya = k.oya;
+        r.first_dealer = ((k.oya as i32 - (k.kyoku.max(1) as i32 - 1)).rem_euclid(4)) as u8;
         r.round_idx = (k.bakaze * 4 + k.kyoku.saturating_sub(1)).min(15);
         for s in 0..4 {
             for &t in &k.tehais[s] {
@@ -822,6 +942,10 @@ impl Tokenizer {
         self.kyotaku = k.kyotaku as i32;
         self.r = r;
         self.pending = None;
+        self.ryuuiisou.push(false);
+        if self.round_fmt() {
+            return self.start_round_format(k);
+        }
         let mut t = Token::new(kind::ROUND_START);
         t.actor = self.rel(k.oya);
         if let Some(s) = self.me() {
@@ -837,6 +961,36 @@ impl Tokenizer {
         self.r.round_start_tok = self.toks.len();
         let i = self.push_tok(t, Some(n));
         self.round_starts.push(i);
+        Ok(())
+    }
+
+    /// Round format: `ROUND_START, SEAT x4, DORA(first indicator)`.
+    fn start_round_format(&mut self, k: &KyokuRow) -> Res {
+        let ranks = self.ranks_fd(&self.scores);
+        let base = if self.cfg.tonpuusen { 0 } else { 1 }; // wind of the last regular round
+        let end_cond = if k.bakaze < base || (k.bakaze == base && k.kyoku < 4) {
+            0
+        } else if k.bakaze == base {
+            1
+        } else if k.bakaze == base + 1 && k.kyoku < 4 {
+            2
+        } else {
+            3
+        };
+        let mut t = Token::new(kind::ROUND_START);
+        t.cat[cat::HONBA] = k.honba.min(8);
+        t.cat[cat::KYOTAKU] = (k.kyotaku as i32).clamp(0, 8) as u8;
+        t.cat[cat::END_COND] = end_cond;
+        t.cat[cat::DEALER_LEADING] = (end_cond == 1 && ranks[k.oya as usize] == 0) as u8;
+        t.cat[cat::TONPUUSEN] = self.cfg.tonpuusen as u8;
+        t.cat[cat::AKA] = 1;
+        self.r.round_start_tok = self.toks.len();
+        let i = self.push_tok(t, None);
+        self.round_starts.push(i);
+        self.emit_seats(false);
+        let mut d = Token::new(kind::DORA);
+        d.tile = k.dora_marker;
+        self.emit_inround(d);
         Ok(())
     }
 
@@ -985,6 +1139,12 @@ impl Tokenizer {
         self.kyotaku += 1;
         let mut t = Token::new(kind::RIICHI_ACCEPTED);
         t.actor = self.rel(ev.actor);
+        if self.round_fmt() {
+            t.cat[cat::KYOTAKU_AFTER] = self.kyotaku.clamp(0, 8) as u8;
+            self.emit_inround(t);
+            self.emit_seats(true);
+            return Ok(());
+        }
         let mut n = [0f32; NUM_F];
         self.num_scores(&mut n);
         self.num_inround(&mut n);
@@ -1157,7 +1317,12 @@ impl Tokenizer {
                 add_tile(&mut h, w);
             }
         }
-        self.reveals.push(RevealJob { seat: a, hand: h, winner: true, ura: o.ura });
+        if self.all_green(&h, a as usize) {
+            *self.ryuuiisou.last_mut().unwrap() = true;
+        }
+        if !self.round_fmt() {
+            self.reveals.push(RevealJob { seat: a, hand: h, winner: true, ura: o.ura });
+        }
         // outcome
         for i in 0..4 {
             self.scores[i] += o.deltas[i];
@@ -1170,6 +1335,9 @@ impl Tokenizer {
             tenpai: 0,
             nagashi: 0,
         });
+        if self.round_fmt() {
+            return Ok(()); // no ROUND_END token
+        }
         let mut t = Token::new(kind::ROUND_END);
         t.actor = self.rel(a);
         t.target = self.rel(ev.target);
@@ -1179,6 +1347,14 @@ impl Tokenizer {
         }
         self.emit_round_end(t, &o.deltas);
         Ok(())
+    }
+
+    /// Every tile of the winning hand (concealed + melds) is one of 2s 3s 4s 6s 8s / green dragon.
+    fn all_green(&self, hand: &[u8; HAND_N], seat: usize) -> bool {
+        const GREEN: [u8; 6] = [19, 20, 21, 23, 25, 32];
+        let ok = |ty: u8| GREEN.contains(&ty);
+        (0..34u8).all(|ty| hand[ty as usize] == 0 || ok(ty))
+            && self.r.melds[seat].iter().all(|m| m.tiles.iter().filter(|&&t| t != NONE).all(|&t| ok(tile37_type(t))))
     }
 
     fn emit_round_end(&mut self, t: Token, deltas: &[i32; 4]) {
@@ -1301,6 +1477,9 @@ impl Tokenizer {
             self.scores[i] += o.deltas[i];
         }
         self.r.outcomes.push(OutcomeRec { sub: sub_k, actor, target: NONE, tenpai, nagashi });
+        if self.round_fmt() {
+            return Ok(()); // no ROUND_END / REVEAL tokens
+        }
         let mut t = Token::new(kind::ROUND_END);
         t.actor = self.rel(actor);
         t.sub = sub_k;
@@ -1399,6 +1578,10 @@ impl Tokenizer {
             let top = (0..4).find(|&i| ranks[i] == 0).unwrap_or(0);
             self.scores[top] += 1000 * self.kyotaku;
             self.kyotaku = 0;
+        }
+        if self.round_fmt() {
+            self.ended = true;
+            return Ok(()); // no GAME_END token
         }
         let mut n = [0f32; NUM_F];
         self.num_scores(&mut n);

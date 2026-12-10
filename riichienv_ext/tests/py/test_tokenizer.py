@@ -1098,3 +1098,435 @@ def test_fixture_covers_decision_classes(fixture_games):
         for seat in range(4):
             bits |= int(np.bitwise_or.reduce(tok(game, seat)["dec_class"], initial=0))
     assert bits == 0x3f
+
+
+# ===============================================================================================================
+# round format (docs/plans/round_format_plan.md)
+# ===============================================================================================================
+from ref_tokenizer import ladder_ref  # noqa: E402
+
+RF = dict(format="round")
+GAME_ONLY_KINDS = {K["GAME_START"], K["GAME_END"], K["ROUND_END"], K["REVEAL"], K["URA"]}
+SAMPLE_DIR = os.environ.get("ROBOICHI_SHARDS_SAMPLE")
+
+
+def rtok(game, seat, **kw):
+    return X.tokenize_game(game, seat=seat, format="round", **kw)
+
+
+def test_round_format_equals_python_reference_fixture(fixture_games):
+    n = 0
+    for g, game in enumerate(fixture_games):
+        for s in range(4):
+            assert_same(rtok(game, s), ref_tokenize(game, seat=s, format="round"), (g, s))
+            n += 1
+    assert n == 200
+
+
+def test_round_format_equals_python_reference_aux_and_tonpuusen(fixture_games):
+    for g in (0, 7):
+        for s in range(4):
+            a = rtok(fixture_games[g], s, aux=True)
+            assert_same(a, ref_tokenize(fixture_games[g], seat=s, aux=True, format="round"), (g, s))
+            assert a["aux_waits"].shape == (len(a["dec_pos"]), 3, 34)
+    for g in (1, 2):
+        a = rtok(fixture_games[g], 3, tonpuusen=True)
+        assert_same(a, ref_tokenize(fixture_games[g], seat=3, format="round", tonpuusen=True), g)
+        assert (a["cat"][a["kind"] == K["ROUND_START"], 4] == 1).all()
+
+
+def test_round_format_golden_games_equal_reference():
+    for name in golden.names():
+        game = golden.load(name)
+        for s in range(4):
+            assert_same(rtok(game, s), ref_tokenize(game, seat=s, format="round"), (name, s))
+
+
+@pytest.mark.skipif(not SAMPLE_DIR or not os.path.isdir(SAMPLE_DIR or ""), reason="no shard sample (ROBOICHI_SHARDS_SAMPLE)")
+def test_round_format_equals_python_reference_shard_sample():
+    n = 0
+    for f in sorted(os.listdir(SAMPLE_DIR)):
+        if not f.endswith(".npz"):
+            continue
+        sh = Shard(os.path.join(SAMPLE_DIR, f))
+        for g in range(0, min(sh.n_games, 12), 3):
+            game = sh.game(g)
+            for s in range(4):
+                assert_same(rtok(game, s), ref_tokenize(game, seat=s, format="round"), (f, g, s))
+                n += 1
+    assert n >= 16
+
+
+def test_game_format_is_unchanged_by_the_round_options(fixture_games):
+    for g in (0, 5):
+        a = tok(fixture_games[g], 1)
+        assert not ({"cat", "round_offsets", "dec_round", "ryuuiisou"} & set(a))
+        assert_same(a, tok(fixture_games[g], 1, format="game", dragon_rot=0), g)
+        assert a["kind"][0] == K["GAME_START"] and a["kind"][-1] == K["GAME_END"]
+        assert (a["kind"] != K["SEAT"]).all() and not (a["flags"] & (1 << 13)).any()
+        assert a["numeric"].shape[1] == 28
+
+
+def test_round_format_rejects_history_and_omniscient(fixture_games):
+    game = fixture_games[0]
+    with pytest.raises(ValueError, match="omniscient"):
+        X.tokenize_game(game, omniscient=True, format="round")
+    with pytest.raises(ValueError, match="omniscient"):
+        X.Tokenizer(omniscient=True, format="round")
+    with pytest.raises(ValueError, match="history"):
+        rtok(game, 0, drop_rounds=1)
+    with pytest.raises(ValueError, match="history"):
+        rtok(game, 0, history_dropout=0.5)
+    with pytest.raises(ValueError, match="format"):
+        X.tokenize_game(game, seat=0, format="nope")
+
+
+def test_round_structure_and_offsets(fixture_games):
+    for g in (0, 3, 9, 20):
+        game = fixture_games[g]
+        ky = game["kyoku"]
+        n_rounds = len(ky["event_row"])
+        for s in range(4):
+            out = rtok(game, s)
+            kind, off = out["kind"], out["round_offsets"].astype(int)
+            L = len(kind)
+            assert not (set(kind.tolist()) & GAME_ONLY_KINDS)
+            assert len(off) == n_rounds + 1 and off[0] == 0 and off[-1] == L and (np.diff(off) > 6).all()
+            assert (np.flatnonzero(kind == K["ROUND_START"]) == off[:-1]).all()
+            for r in range(n_rounds):
+                a, b = off[r], off[r + 1]
+                assert kind[a:a + 6].tolist() == [K["ROUND_START"]] + [K["SEAT"]] * 4 + [K["DORA"]]
+                assert out["actor"][a + 1:a + 5].tolist() == [0, 1, 2, 3]
+                assert (out["round_idx"][a:b] == min(ky["bakaze"][r] * 4 + ky["kyoku"][r] - 1, 15)).all()
+                assert out["tile"][a + 5] == ky["dora_marker"][r]
+                # no tile / actor on the header tokens
+                assert (out["tile"][a:a + 5] == 255).all() and (out["target"][a:a + 5] == 255).all()
+                # every SEAT after the 4 header ones follows a RIICHI_ACCEPTED, in blocks of 4
+                body = kind[a + 6:b]
+                assert (body != K["ROUND_START"]).all()
+            # decisions: round index and a position behind the header
+            dr, dp = out["dec_round"].astype(int), out["dec_pos"].astype(int)
+            assert len(dr) == len(dp)
+            assert (off[dr] + 6 <= dp).all() and (dp < off[dr + 1]).all()
+            assert out["ryuuiisou"].shape == (n_rounds,) and out["ryuuiisou"].dtype == bool
+            assert out["cat"].shape == (L, 10) and out["cat"].dtype == np.uint8
+
+
+def test_round_format_tokens_equal_game_format_gameplay(fixture_games):
+    """Dropping the header tokens / SEAT updates, the gameplay tokens are exactly those of the game format (same
+    hand, numerics for tiles-left / turn / dora / aka, decisions and outcome labels)."""
+    keep_num = [13, 14, 19, 20]
+    for g in (0, 4, 11, 30, 41):
+        game = fixture_games[g]
+        for s in (0, 2):
+            a = rtok(game, s, aux=True)
+            b = tok(game, s, aux=True)
+            ka, kb = a["kind"], b["kind"]
+            off = a["round_offsets"].astype(int)
+            first_dora = off[:-1] + 5
+            ma = (ka != K["SEAT"]) & (ka != K["ROUND_START"])
+            ma[first_dora] = False
+            mb = ~np.isin(kb, list(GAME_ONLY_KINDS | {K["ROUND_START"]}))
+            assert ma.sum() == mb.sum(), (g, s)
+            for name in ("kind", "actor", "target", "tile", "tile2", "sub", "round_idx", "turn", "flags", "meld", "hand"):
+                assert np.array_equal(a[name][ma], b[name][mb]), (g, s, name)
+            assert np.array_equal(a["numeric"][ma][:, keep_num], b["numeric"][mb][:, keep_num])
+            # the DORA token carries the starting hand of the game format's ROUND_START... which has the hand too
+            rs = np.flatnonzero(kb == K["ROUND_START"])
+            assert np.array_equal(a["hand"][first_dora], b["hand"][rs])
+            assert a["tile"][first_dora].tolist() == b["tile"][rs].tolist()
+            # decision labels
+            pos_a = np.flatnonzero(ma)
+            pos_b = np.flatnonzero(mb)
+            to_a = {int(pb): int(pa) for pa, pb in zip(pos_a, pos_b)}
+            # (a decision keyed on a RIICHI_ACCEPTED reads at the last of its 4 refreshed SEAT tokens)
+            want = [to_a[int(p)] + (4 if kb[p] == K["RIICHI_ACCEPTED"] else 0) for p in b["dec_pos"]]
+            assert want == a["dec_pos"].tolist()
+            for name in ("dec_target", "dec_mask", "dec_kan_select", "dec_class", "dec_weight", "aux_outcome", "aux_shanten",
+                         "aux_opp_tenpai", "aux_waits"):
+                assert np.array_equal(a[name], b[name]), (g, s, name)
+
+
+def test_round_format_hand_vector_zero_on_header_only(fixture_games):
+    for g in (0, 6):
+        out = rtok(fixture_games[g], 1)
+        kind, hand = out["kind"], out["hand"]
+        head = np.isin(kind, [K["ROUND_START"], K["SEAT"]])
+        assert not hand[head].any()
+        assert (hand[~head].sum(axis=1) > 0).all()
+        first = out["round_offsets"][:-1].astype(int) + 5
+        assert (hand[first][:, :34].sum(axis=1) == 13).all()  # the starting hand sits on the first DORA
+        assert not out["reveal"].any()
+
+
+def test_round_start_and_seat_fields(fixture_games):
+    for g in (0, 8, 14):
+        game = fixture_games[g]
+        ky = game["kyoku"]
+        for s in range(4):
+            out = rtok(game, s)
+            off = out["round_offsets"].astype(int)
+            cat, num = out["cat"], out["numeric"].astype(np.float32)
+            for r in range(len(off) - 1):
+                a = off[r]
+                idx = min(ky["bakaze"][r] * 4 + ky["kyoku"][r] - 1, 15)
+                rs = cat[a]
+                assert rs[0] == min(ky["honba"][r], 8) and rs[1] == min(ky["kyotaku"][r], 8)
+                assert rs[2] == (0 if idx < 7 else 1 if idx == 7 else 2 if idx < 11 else 3)
+                assert rs[4] == 0 and rs[5] == 1 and (rs[6:] == 255).all()
+                sc = ky["scores"][r]
+                oya = ky["oya"][r]
+                first_dealer = (int(oya) - (int(ky["kyoku"][r]) - 1)) % 4
+                ranks = []
+                for q in range(4):
+                    c, n = cat[a + 1 + q], num[a + 1 + q]
+                    o = (s + q) % 4
+                    assert int(c[0]) == (o - int(oya)) % 4 and c[1] == (o == oya) and c[2] == (o == first_dealer)
+                    ranks.append(c[3])
+                    assert n[25] == pytest.approx(sc[o] / 1e5, abs=2e-3) and n[26] == pytest.approx((sc[o] - sc[s]) / 1e5, abs=2e-3)
+                    assert not n[:25].any() and not n[27:].any()
+                    if q == 0:
+                        assert (c[4:] == 255).all()
+                    else:
+                        assert (c[4:] <= 10).all()
+                assert sorted(ranks) == [0, 1, 2, 3]
+                lead = int(rs[2] == 1 and ranks[(oya - s) % 4] == 0)
+                assert rs[3] == lead
+            # gameplay tokens carry no scores / honba / kyotaku / ranks / placement
+            gp = ~np.isin(out["kind"], [K["SEAT"], K["ROUND_START"]])
+            assert not out["numeric"][gp][:, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 21, 22, 23, 24]].any()
+            assert (cat[gp][:, 1:] == 255).all()
+
+
+def test_seat_tokens_refresh_after_every_riichi(fixture_games):
+    n_acc = 0
+    for g in range(0, 30):
+        game = fixture_games[g]
+        for s in (0, 3):
+            out = rtok(game, s)
+            kind, flags, cat, num = out["kind"], out["flags"], out["cat"], out["numeric"].astype(np.float32)
+            off = out["round_offsets"].astype(int)
+            ky = game["kyoku"]
+            for r in range(len(off) - 1):
+                kyotaku = int(ky["kyotaku"][r])
+                scores = np.array(ky["scores"][r], float)
+                for i in range(off[r] + 6, off[r + 1]):
+                    if kind[i] == K["RIICHI_ACCEPTED"]:
+                        n_acc += 1
+                        kyotaku += 1
+                        who = (s + int(out["actor"][i])) % 4
+                        scores[who] -= 1000
+                        assert cat[i][0] == min(kyotaku, 8) and (cat[i][1:] == 255).all()
+                        blk = slice(i + 1, i + 5)
+                        assert (kind[blk] == K["SEAT"]).all() and (flags[blk] & (1 << 13)).all()
+                        assert out["actor"][blk].tolist() == [0, 1, 2, 3]
+                        for q in range(4):
+                            o = (s + q) % 4
+                            assert num[i + 1 + q][25] == pytest.approx(scores[o] / 1e5, abs=2e-3)
+                            assert num[i + 1 + q][26] == pytest.approx((scores[o] - scores[s]) / 1e5, abs=2e-3)
+                        assert sorted(cat[blk][:, 3].tolist()) == [0, 1, 2, 3]
+                    elif kind[i] == K["SEAT"]:
+                        assert kind[i - 1] in (K["RIICHI_ACCEPTED"], K["SEAT"]) and flags[i] & (1 << 13)
+                # the initial header SEAT tokens are not updates
+                assert not (flags[off[r] + 1:off[r] + 5] & (1 << 13)).any()
+    assert n_acc > 20
+
+
+def test_round_format_streaming_equals_batch(fixture_games):
+    for g in range(0, 10):
+        game = fixture_games[g]
+        for s in range(4):
+            t = X.Tokenizer(seat=s, format="round")
+            feed_game(t, game)
+            assert_same(t.tokens(), rtok(game, s), (g, s), skip=("n_dropped_rounds",))
+
+
+# ------------------------------------------------------------------------------------------ ladder
+def test_ladder_rust_equals_python_reference_randomized():
+    rng = random.Random(7)
+    n = 0
+    for _ in range(30000):
+        base = rng.choice([25000, 25000, 30000, 20000])
+        scores = [base + 100 * rng.randint(-250, 250) for _ in range(4)]
+        if rng.random() < 0.3:  # many ties
+            scores = [rng.choice([24000, 25000, 26000]) for _ in range(4)]
+        dealer, fd = rng.randrange(4), rng.randrange(4)
+        honba, kyotaku = rng.randint(0, 8), rng.randint(0, 8)
+        w, v = rng.sample(range(4), 2)
+        c = rng.randrange(3)
+        a = X.ladder_class(scores, dealer, fd, honba, kyotaku, w, v, c)
+        assert a == ladder_ref(scores, dealer, fd, honba, kyotaku, w, v, c), (scores, dealer, fd, honba, kyotaku, w, v, c)
+        n += a > 0
+    assert n > 10000
+
+
+def test_ladder_hand_computed_cases():
+    L = X.ladder_class
+    # winner 2 trails seat 1 by 2000, dealer 0: ron 2 han / ron off a third player 3 han / tsumo 2 han
+    sc = [25000, 27000, 25000, 23000]
+    assert [L(sc, 0, 0, 0, 0, 2, 1, c) for c in range(3)] == [2, 3, 2]
+    # honba 1 + one stick on the table
+    assert [L(sc, 0, 0, 1, 1, 2, 1, c) for c in range(3)] == [1, 1, 1]
+    # already ahead / ties by first-dealer order
+    assert L([25000] * 4, 0, 0, 0, 0, 1, 2, 0) == 0 and L([25000] * 4, 0, 2, 0, 0, 1, 2, 0) == 1
+    # impossible
+    assert L([0, 100000, 0, 0], 0, 0, 0, 0, 2, 1, 0) == 10
+
+
+# ------------------------------------------------------------------------------------------ ryuuiisou
+def green_game(tehai0, tehai3_extra=None, pon=False, win_tile="F"):
+    ev = [{"type": "start_game"},
+          {"type": "start_kyoku", "bakaze": "E", "dora_marker": "5p", "kyoku": 1, "honba": 0, "kyotaku": 0, "oya": 0,
+           "scores": [25000] * 4,
+           "tehais": [tehai0, ["5m"] * 13, ["5m"] * 13, ["5m"] * 12 + [tehai3_extra or "5m"]]}]
+    if not pon:
+        ev += [{"type": "tsumo", "actor": 0, "pai": win_tile},
+               {"type": "hora", "actor": 0, "target": 0, "pai": win_tile, "deltas": [48000, -16000, -16000, -16000]}]
+    else:
+        ev += [{"type": "tsumo", "actor": 1, "pai": "5m"}, {"type": "dahai", "actor": 1, "pai": "5m", "tsumogiri": True},
+               {"type": "tsumo", "actor": 2, "pai": "5m"}, {"type": "dahai", "actor": 2, "pai": "5m", "tsumogiri": True},
+               {"type": "tsumo", "actor": 3, "pai": "5m"}, {"type": "dahai", "actor": 3, "pai": "6s", "tsumogiri": False},
+               {"type": "pon", "actor": 0, "target": 3, "pai": "6s", "consumed": ["6s", "6s"]},
+               {"type": "dahai", "actor": 0, "pai": "F", "tsumogiri": False},
+               {"type": "tsumo", "actor": 1, "pai": "5m"}, {"type": "dahai", "actor": 1, "pai": "5m", "tsumogiri": True},
+               {"type": "tsumo", "actor": 2, "pai": "5m"}, {"type": "dahai", "actor": 2, "pai": "5m", "tsumogiri": True},
+               {"type": "tsumo", "actor": 3, "pai": "5m"}, {"type": "dahai", "actor": 3, "pai": "5m", "tsumogiri": True},
+               {"type": "tsumo", "actor": 0, "pai": win_tile},
+               {"type": "hora", "actor": 0, "target": 0, "pai": win_tile, "deltas": [48000, -16000, -16000, -16000]}]
+    return ev + [{"type": "end_kyoku"}, {"type": "end_game"}]
+
+
+def ryuu_flags(ev, seat=1):
+    t = X.Tokenizer(seat=seat, format="round")
+    for e in ev:
+        t.push_mjai(e)
+    return t.tokens()["ryuuiisou"].tolist()
+
+
+def test_ryuuiisou_flag_synthetic():
+    green = ["2s"] * 3 + ["3s"] * 3 + ["4s"] * 3 + ["6s"] * 3 + ["F"]
+    assert ryuu_flags(green_game(green)) == [True]            # tsumo, concealed
+    assert ryuu_flags(green_game(green, win_tile="8s")) == [True]   # detection is tile based: 8s is green too
+    assert ryuu_flags(green_game(green, win_tile="5s")) == [False]  # 5s is not green
+    notgreen = ["2s"] * 3 + ["3s"] * 3 + ["4s"] * 3 + ["6s"] * 3 + ["C"]
+    assert ryuu_flags(green_game(notgreen, win_tile="C")) == [False]
+    # a pon of 6s: melds count
+    h = ["2s"] * 3 + ["3s"] * 3 + ["4s"] * 3 + ["6s", "6s", "8s", "F"]
+    h3 = "6s"
+    assert ryuu_flags(green_game(h, h3, pon=True, win_tile="8s")) == [True]
+    assert ryuu_flags(green_game(h, h3, pon=True, win_tile="8s"), seat=0) == [True]
+    # the same hand with a non-green called tile (the pon is of 6s, so swap a concealed set instead)
+    h_bad = ["2s"] * 3 + ["3s"] * 3 + ["4s"] * 3 + ["6s", "6s", "8s", "F"]
+    h_bad[0:3] = ["1s"] * 3
+    assert ryuu_flags(green_game(h_bad, h3, pon=True, win_tile="8s")) == [False]
+    # same flag in the Python reference
+    for s in range(4):
+        out = X.tokenize_game(encode_stream(green_game(green)), seat=s, format="round")
+        assert out["ryuuiisou"].tolist() == [True]
+        assert out["ryuuiisou"].tolist() == ref_tokenize(encode_stream(green_game(green)), seat=s, format="round")["ryuuiisou"].tolist()
+
+
+def encode_stream(events):
+    """mjai events -> a game dict in the shard layout (no decisions)"""
+    t = X.encode_events(events)
+    n = len(t["ev_type"])
+    return {"events": {"type": t["ev_type"], "actor": t["ev_actor"], "target": t["ev_target"], "pai": t["ev_pai"],
+                       "flags": t["ev_flags"], "consumed": t["ev_consumed"]},
+            "kyoku": {k[3:]: v for k, v in t.items() if k.startswith("ky_")},
+            "outcome": {k[3:]: v for k, v in t.items() if k.startswith("oc_")},
+            "decisions": None, "meta": {}}
+
+
+def test_ryuuiisou_in_the_fixture_is_consistent(fixture_games):
+    # fixture games: flag only where the winning hand really is all green (reference computes it independently)
+    for g in range(0, 50):
+        for s in (0,):
+            assert rtok(fixture_games[g], s)["ryuuiisou"].tolist() == ref_tokenize(fixture_games[g], seat=s, format="round")["ryuuiisou"].tolist()
+
+
+# ------------------------------------------------------------------------------------------ dragon rotation
+def rotate_dragons_game(game, r):
+    rt = np.array([X.rot_tile(t, r) for t in range(256)], np.uint8)
+    ev = dict(game["events"])
+    ev["pai"] = rt[ev["pai"]]
+    ev["consumed"] = rt[ev["consumed"]]
+    ky = dict(game["kyoku"])
+    ky["dora_marker"] = rt[ky["dora_marker"]]
+    ky["tehais"] = rt[ky["tehais"]]
+    oc = dict(game["outcome"])
+    oc["ura_markers"] = rt[oc["ura_markers"]]
+    dec = dict(game["decisions"])
+    a = dec["action"].copy()
+    m = (a <= 36) | dec["kan_select"]
+    a[m] = rt[a[m]]
+    dec["action"] = a
+    dec["mask"] = np.array([X.rot_mask(int(x), r) for x in dec["mask"]], np.uint64)
+    return {"events": ev, "kyoku": ky, "outcome": oc, "decisions": dec, "meta": game["meta"]}
+
+
+def test_dragon_rotation_tile_mask_exhaustive():
+    for r in range(3):
+        for t in range(256):
+            want = {31: 31 + r % 3, 32: 31 + (1 + r) % 3, 33: 31 + (2 + r) % 3}.get(t, t)
+            assert X.rot_tile(t, r) == want
+        for t in range(37):
+            # indicator -> dora: P -> F -> C -> P is the same cycle, so the rotation commutes with dora_of
+            assert X.dora_of(X.rot_tile(t, r)) == X.rot_tile(X.dora_of(t), r), (r, t)
+        full = (1 << 46) - 1
+        assert X.rot_mask(full, r) == full
+        for b in range(64):
+            assert X.rot_mask(1 << b, r) == 1 << X.rot_tile(b, r) if b < 37 else X.rot_mask(1 << b, r) == 1 << b
+        assert X.rot_mask(0b111 << 31, r) == 0b111 << 31
+    # rotation by 1 then 2 = identity; by 1 moves white->green->red->white
+    assert [X.rot_tile(t, 1) for t in (31, 32, 33)] == [32, 33, 31]
+    for t in range(256):
+        assert X.rot_tile(X.rot_tile(t, 1), 2) == t
+    # composition with suit permutations commutes
+    for p in PERMS:
+        for t in range(256):
+            assert X.rot_tile(X.perm_tile(t, list(p)), 1) == X.perm_tile(X.rot_tile(t, 1), list(p))
+
+
+@pytest.mark.parametrize("fmt", ["game", "round"])
+def test_dragon_rotation_all_rotations_all_tokens(fixture_games, fmt):
+    for g in (0, 5, 17):
+        game = fixture_games[g]
+        for r in (1, 2):
+            rg = rotate_dragons_game(game, r)
+            for s in (None, 0, 2):
+                if s is None and fmt == "round":
+                    continue
+                a = X.tokenize_game(rg, seat=s, omniscient=s is None, aux=s is not None, format=fmt)
+                b = X.tokenize_game(game, seat=s, omniscient=s is None, aux=s is not None, format=fmt, dragon_rot=r)
+                assert_same(a, b, (g, r, s), skip=("ryuuiisou",))
+    # and together with a suit permutation
+    game = fixture_games[2]
+    for p in PERMS[1:4]:
+        for r in (1, 2):
+            a = X.tokenize_game(rotate_dragons_game(permute_game(game, p), r), seat=1, format=fmt)
+            b = X.tokenize_game(game, seat=1, format=fmt, suit_perm=list(p), dragon_rot=r)
+            assert_same(a, b, (p, r), skip=("ryuuiisou",))
+
+
+def test_dragon_rotation_golden_and_hand_counts(fixture_games):
+    for name in golden.names():
+        game = golden.load(name)
+        for r in (1, 2):
+            assert_same(rtok(rotate_dragons_game(game, r), 1), rtok(game, 1, dragon_rot=r), (name, r), skip=("ryuuiisou",))
+    base = rtok(fixture_games[0], 0)
+    for r in (1, 2):
+        rot = rtok(fixture_games[0], 0, dragon_rot=r)
+        for i in range(3):
+            assert np.array_equal(rot["hand"][:, 31 + (i + r) % 3], base["hand"][:, 31 + i])
+        assert np.array_equal(rot["hand"][:, :31], base["hand"][:, :31]) and np.array_equal(rot["numeric"], base["numeric"])
+        assert np.array_equal(rot["cat"], base["cat"]) and np.array_equal(rot["ryuuiisou"], base["ryuuiisou"])
+    # seeded random rotation
+    a = rtok(fixture_games[0], 0, dragon_rot="random", seed=11)
+    b = rtok(fixture_games[0], 0, dragon_rot="random", seed=11)
+    assert_same(a, b)
+    seen = {int(rtok(fixture_games[0], 0, dragon_rot="random", seed=s)["hand"][:, 31:34].sum(axis=0).argmax()) for s in range(30)}
+    assert len(seen) >= 2
+    with pytest.raises(ValueError):
+        rtok(fixture_games[0], 0, dragon_rot=3)
+    with pytest.raises(ValueError):
+        rtok(fixture_games[0], 0, dragon_rot="x")

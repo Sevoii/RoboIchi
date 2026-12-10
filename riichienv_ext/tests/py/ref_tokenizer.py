@@ -20,10 +20,13 @@ KANS = (DAIMINKAN, KAKAN, ANKAN)
 
 (K_GAME_START, K_ROUND_START, K_DORA, K_ROUND_END, K_REVEAL, K_URA, K_GAME_END, K_SELF_DRAW, K_OPP_TURN, K_OPP_DRAW,
  K_OPP_CALL, K_RIICHI_ACC, K_ACT_DISCARD, K_ACT_RIICHI, K_ACT_CHI, K_ACT_PON, K_ACT_KAN, K_ACT_KAN_SELECT,
- K_ACT_AGARI, K_ACT_RYUKYOKU, K_ACT_PASS) = range(21)
+ K_ACT_AGARI, K_ACT_RYUKYOKU, K_ACT_PASS, K_SEAT) = range(22)
 
 F_TSUMOGIRI, F_RIICHI, F_RINSHAN, F_LAST, F_CHANKAN, F_TRUNC, F_AFTER_CALL, F_OMNI = 1, 2, 4, 8, 16, 32, 64, 128
 F_WINNER = 1 << 12
+F_UPDATE = 1 << 13
+CAT_N = 10
+GREEN = (19, 20, 21, 23, 25, 32)  # 2s 3s 4s 6s 8s, green dragon
 O_TSUMO, O_RON, O_EXH, O_NAGASHI, O_KYUUSHU, O_SUUFON, O_SUUCHA, O_SUUKAIKAN, O_SANCHAHOU = range(9)
 NUM_F = 28
 NONE = 255
@@ -147,12 +150,54 @@ def waits_ref(counts, n_melds=0):
     return m
 
 
+# ------------------------------------------------------------------------------------------ ladder (reference)
+LADDER_BASE = [30 * 2 ** (han + 2) for han in (1, 2, 3, 4)] + [2000, 3000, 4000, 6000, 8000]
+
+
+def up100(x):
+    return -(-x // 100) * 100
+
+
+def win_payments(base, winner, dealer, honba, kyotaku, case, loser):
+    """{seat: score change} of a win. case: 'ron' (loser pays) or 'tsumo'."""
+    ch = {s: 0 for s in range(4)}
+    if case == "ron":
+        pay = up100(base * (6 if winner == dealer else 4)) + 300 * honba
+        ch[loser] -= pay
+        ch[winner] += pay
+    else:
+        for s in range(4):
+            if s == winner:
+                continue
+            m = 2 if (winner == dealer or s == dealer) else 1
+            pay = up100(base * m) + 100 * honba
+            ch[s] -= pay
+            ch[winner] += pay
+    ch[winner] += 1000 * kyotaku
+    return ch
+
+
+def ladder_ref(scores, dealer, first_dealer, honba, kyotaku, winner, victim, case):
+    """case 0 = ron off the victim, 1 = ron off another player, 2 = tsumo. Returns 0..10."""
+    def ahead(sc, a, b):
+        return (sc[a], -((a - first_dealer) % 4)) > (sc[b], -((b - first_dealer) % 4))
+
+    if ahead(scores, winner, victim):
+        return 0
+    loser = victim if case == 0 else next(s for s in range(4) if s not in (winner, victim))
+    for cls, base in enumerate(LADDER_BASE, start=1):
+        ch = win_payments(base, winner, dealer, honba, kyotaku, "tsumo" if case == 2 else "ron", loser)
+        if ahead([scores[s] + ch[s] for s in range(4)], winner, victim):
+            return cls
+    return 10
+
+
 def f16(x):
     return np.float32(x).astype(np.float16)
 
 
 class Ref:
-    def __init__(self, game, seat, omni, aux, rule_flags=0):
+    def __init__(self, game, seat, omni, aux, rule_flags=0, fmt="game", tonpuusen=False):
         e = game["events"]
         self.n = len(e["type"])
         self.E = [(int(e["type"][i]), int(e["actor"][i]), int(e["target"][i]), int(e["pai"][i]), int(e["flags"][i]),
@@ -176,6 +221,12 @@ class Ref:
                     self.legal43.setdefault(i, set()).add(p)
         self.seat, self.omni, self.aux = seat, omni, aux and not omni
         self.rule_flags = rule_flags
+        self.round_fmt = fmt == "round"
+        assert fmt in ("game", "round")
+        assert not (self.round_fmt and omni), "no omniscient round format"
+        self.tonpuusen = tonpuusen
+        self.ryuuiisou = []
+        self.round_start_idx = []
         self.toks = []
         self.dec_out = []
         self.round_starts = []
@@ -197,9 +248,10 @@ class Ref:
     # --------------------------------------------------------------------------------------------
     def run(self):
         E = self.E
-        self.toks.append(self.mk(K_GAME_START, actor=NONE if self.omni else self.seat,
-                                 flags=(F_OMNI if self.omni else 0) | (self.rule_flags & 0xE000), hand=None,
-                                 rnd=0, turn=0))
+        if not self.round_fmt:
+            self.toks.append(self.mk(K_GAME_START, actor=NONE if self.omni else self.seat,
+                                     flags=(F_OMNI if self.omni else 0) | (self.rule_flags & 0xE000), hand=None,
+                                     rnd=0, turn=0))
         i = 1
         while i < self.n:
             ty = E[i][0]
@@ -210,17 +262,19 @@ class Ref:
                 self.do_round(i, j)
                 i = j + 1
             elif ty == END_GAME:
-                self.do_end_game()
+                if not self.round_fmt:
+                    self.do_end_game()
                 i += 1
             else:
                 raise AssertionError(f"unexpected event {ty} at {i}")
         return self.arrays()
 
     def mk(self, kind, actor=NONE, target=NONE, tile=NONE, tile2=NONE, sub=NONE, meld=None, flags=0, hand=None,
-           reveal=None, numeric=None, rnd=None, turn=None, hands4=None):
+           reveal=None, numeric=None, rnd=None, turn=None, hands4=None, cat=None):
         return dict(kind=kind, actor=actor, target=target, tile=tile, tile2=tile2, sub=sub,
                     meld=list(meld) if meld is not None else [NONE] * 4, flags=flags,
-                    hand=hand, reveal=reveal, numeric=numeric, round_idx=rnd, turn=turn, hands4=hands4)
+                    hand=hand, reveal=reveal, numeric=numeric, round_idx=rnd, turn=turn, hands4=hands4,
+                    cat=list(cat) if cat is not None else [NONE] * CAT_N)
 
     # --------------------------------------------------------------------------------------------
     def do_round(self, r0, r1):
@@ -285,8 +339,13 @@ class Ref:
         self.kyotaku = kyotaku
         # ---------------- tokens
         self.round_starts.append(len(self.toks))
-        self.emit(K_ROUND_START, r0, actor=self.rel(oya), tile=int(kr["dora_marker"][k]),
-                  target=NONE if self.omni else (self.seat - oya) % 4, num="start", honba=honba, kyotaku=kyotaku)
+        self.ryuuiisou.append(False)
+        self.first_dealer = (oya - (kyoku - 1)) % 4
+        if self.round_fmt:
+            self.round_header(r0, int(kr["dora_marker"][k]))
+        else:
+            self.emit(K_ROUND_START, r0, actor=self.rel(oya), tile=int(kr["dora_marker"][k]),
+                      target=NONE if self.omni else (self.seat - oya) % 4, num="start", honba=honba, kyotaku=kyotaku)
         self.outcomes = []
         self.reveals = []
         dec_start = len(self.dec_out)
@@ -307,7 +366,11 @@ class Ref:
                 n_acc += 1
                 self.scores[a] -= 1000
                 self.kyotaku += 1
-                self.emit(K_RIICHI_ACC, i, actor=self.rel(a), num="riichi_acc")
+                if self.round_fmt:
+                    self.emit(K_RIICHI_ACC, i, actor=self.rel(a), cat=[min(self.kyotaku, 8)] + [NONE] * (CAT_N - 1))
+                    self.seat_tokens(i, update=True)
+                else:
+                    self.emit(K_RIICHI_ACC, i, actor=self.rel(a), num="riichi_acc")
             elif ty in CALLS:
                 self.ev_call(i)
             elif ty == DORA:
@@ -336,6 +399,45 @@ class Ref:
         self.last_round_kyotaku = self.kyotaku
 
     # --------------------------------------------------------------------------------------------
+    def ranks_fd(self, sc):
+        fd = self.first_dealer
+        return [sum(1 for j in range(4) if (sc[j], -((j - fd) % 4)) > (sc[i], -((i - fd) % 4))) for i in range(4)]
+
+    def round_header(self, i, dora_marker):
+        """round format: ROUND_START, SEAT x4, DORA"""
+        rnd = self.rnd
+        last_wind = 0 if self.tonpuusen else 1
+        if self.bakaze < last_wind or (self.bakaze == last_wind and self.kyoku < 4):
+            cond = 0
+        elif self.bakaze == last_wind:
+            cond = 1
+        elif self.bakaze == last_wind + 1 and self.kyoku < 4:
+            cond = 2
+        else:
+            cond = 3
+        rk = self.ranks_fd(self.scores)
+        leading = int(cond == 1 and rk[self.oya] == 0)
+        cat = [min(self.honba, 8), min(self.kyotaku, 8), cond, leading, int(self.tonpuusen), 1] + [NONE] * 4
+        self.emit(K_ROUND_START, i, num="none", nohand=True, cat=cat)
+        self.seat_tokens(i, update=False)
+        self.emit(K_DORA, i, tile=dora_marker)
+
+    def seat_tokens(self, i, update):
+        sc, me = self.scores, self.seat
+        rk = self.ranks_fd(sc)
+        for q in range(4):
+            o = (me + q) % 4
+            cat = [(o - self.oya) % 4, int(o == self.oya), int(o == self.first_dealer), rk[o]] + [NONE] * 6
+            if q:
+                for c in range(3):
+                    cat[4 + c] = ladder_ref(sc, self.oya, self.first_dealer, self.honba, self.kyotaku, me, o, c)
+                    cat[7 + c] = ladder_ref(sc, self.oya, self.first_dealer, self.honba, self.kyotaku, o, me, c)
+            n = np.zeros(NUM_F, np.float32)
+            n[25] = np.float32(sc[o]) / np.float32(1e5)
+            n[26] = np.float32(sc[o] - sc[me]) / np.float32(1e5)
+            self.emit(K_SEAT, i, actor=q, flags=F_UPDATE if update else 0, num="given", numeric_given=n,
+                      nohand=True, cat=cat)
+
     def state_num(self, i, kind, honba=None, kyotaku=None, deltas=None):
         n = np.zeros(NUM_F, np.float32)
         f = np.float32
@@ -387,8 +489,12 @@ class Ref:
         honba = kw.pop("honba", None)
         kyotaku = kw.pop("kyotaku", None)
         deltas = kw.pop("deltas", None)
+        nohand = kw.pop("nohand", False)
+        given = kw.pop("numeric_given", None)
         if num == "none":
             numeric = np.zeros(NUM_F, np.float32)
+        elif num == "given":
+            numeric = given
         else:
             numeric = self.state_num(i, num if num != "start" else "start", honba, kyotaku, deltas)
         hi = i if hand_at is None else hand_at
@@ -396,7 +502,7 @@ class Ref:
         hand = None
         if self.omni:
             hands4 = [h[:] for h in self.H[hi]]
-        else:
+        elif not nohand:
             hand = self.H[hi][self.seat][:]
         t = self.mk(kind, hand=hand, hands4=hands4, numeric=numeric, rnd=self.rnd, turn=self.turn(i) if kind != K_GAME_END else 0, **kw)
         self.toks.append(t)
@@ -498,11 +604,16 @@ class Ref:
             w = E[j]
             wt = w[3] if w[0] == DAHAI else (w[3] if w[0] == KAKAN else ty_of(w[5][0]))
             add_tile(hand, wt)
-        self.reveals.append((a, hand, True, ura))
+        if all(hand[t] == 0 or t in GREEN for t in range(34)) and \
+                all(x == NONE or ty_of(x) in GREEN for m in self.M[i][a] for x in m[1]):
+            self.ryuuiisou[-1] = True
         for x in range(4):
             self.scores[x] += deltas[x]
         self.kyotaku = 0
         self.outcomes.append((O_TSUMO if tsumo else O_RON, a, tg, 0, 0))
+        if self.round_fmt:
+            return
+        self.reveals.append((a, hand, True, ura))
         self.emit(K_ROUND_END, i, actor=self.rel(a), target=self.rel(tg), sub=O_TSUMO if tsumo else O_RON,
                   flags=F_CHANKAN if chankan else 0, num="round_end", deltas=deltas)
 
@@ -573,6 +684,8 @@ class Ref:
         for s in range(4):
             if nag >> s & 1:
                 fl |= 1 << (8 + self.rel(s))
+        if self.round_fmt:
+            return
         self.emit(K_ROUND_END, i, actor=self.rel(actor), sub=sub, flags=fl, num="round_end", deltas=deltas)
         if sub == O_KYUUSHU:
             self.reveals.append((actor, self.H[i][actor][:], False, [NONE] * 5))
@@ -721,6 +834,12 @@ class Ref:
         out["dec_kan_select"] = np.array([d["kan_select"] for d in D], bool)
         out["dec_class"] = np.array([d["dec_class"] for d in D], np.uint8)
         out["dec_weight"] = np.array([d["weight"] for d in D], np.float16)
+        if self.round_fmt:
+            import bisect
+            out["cat"] = np.array([t["cat"] for t in T], np.uint8).reshape(L, CAT_N)
+            out["round_offsets"] = np.array(self.round_starts + [L], np.uint32)
+            out["dec_round"] = np.array([bisect.bisect_right(self.round_starts, d["pos"]) - 1 for d in D], np.uint32)
+            out["ryuuiisou"] = np.array(self.ryuuiisou, bool)
         if self.aux:
             out["aux_opp_tenpai"] = np.array([d["opp_tenpai"] for d in D], np.uint8).reshape(len(D), 3)
             out["aux_waits"] = np.array([[[w >> t & 1 for t in range(34)] for w in d["waits"]] for d in D],
@@ -730,6 +849,6 @@ class Ref:
         return out
 
 
-def ref_tokenize(game, seat=None, omniscient=False, aux=False, rule_flags=0):
-    r = Ref(game, seat, omniscient, aux, rule_flags)
+def ref_tokenize(game, seat=None, omniscient=False, aux=False, rule_flags=0, format="game", tonpuusen=False):
+    r = Ref(game, seat, omniscient, aux, rule_flags, format, tonpuusen)
     return r.run()

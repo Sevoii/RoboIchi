@@ -19,7 +19,7 @@
 //! shard tokenization (ACT_AGARI, target 43, ROUND_END sanchahou).
 
 use crate::events::{EventRow, KyokuRow, OutcomeRow};
-use crate::tokenizer::{ActionIn, Aux, Config, TokError, Tokenizer, View};
+use crate::tokenizer::{ActionIn, Aux, Config, Format, TokError, Tokenizer, View};
 
 pub const OUT_EXECUTED: u8 = 0;
 pub const OUT_PREEMPTED: u8 = 1;
@@ -60,21 +60,28 @@ struct Game {
 pub struct Live {
     aux: bool,
     rule_flags: u16,
+    format: Format,
     games: Vec<Game>,
     last: Vec<(usize, u8, u64, bool)>,
 }
 
-fn fresh(aux: bool, rule_flags: u16) -> Game {
+fn fresh(aux: bool, rule_flags: u16, format: Format) -> Game {
     let mut tk: Vec<Tokenizer> = (0..4u8)
-        .map(|s| Tokenizer::new(Config { view: View::Player(s), aux, rule_flags }))
+        .map(|s| Tokenizer::new(Config { view: View::Player(s), aux, rule_flags, format, tonpuusen: false }))
         .collect();
-    tk.push(Tokenizer::new(Config { view: View::Omni, aux: false, rule_flags }));
+    // the omniscient view has no round format yet: it stays a game-format sequence
+    tk.push(Tokenizer::new(Config { view: View::Omni, aux: false, rule_flags, format: Format::Game, tonpuusen: false }));
     Game { tk, held: Default::default(), tent: Default::default() }
 }
 
 impl Live {
     pub fn new(n_games: usize, aux: bool, rule_flags: u16) -> Self {
-        Live { aux, rule_flags, games: (0..n_games).map(|_| fresh(aux, rule_flags)).collect(), last: vec![] }
+        Self::with_format(n_games, aux, rule_flags, Format::Game)
+    }
+
+    /// `format` applies to the player views; the omniscient view is always game format.
+    pub fn with_format(n_games: usize, aux: bool, rule_flags: u16, format: Format) -> Self {
+        Live { aux, rule_flags, format, games: (0..n_games).map(|_| fresh(aux, rule_flags, format)).collect(), last: vec![] }
     }
 
     pub fn n_games(&self) -> usize {
@@ -111,7 +118,7 @@ impl Live {
         }
         for (g, &ng) in p.new_game.iter().enumerate() {
             if ng {
-                self.games[g] = fresh(self.aux, self.rule_flags);
+                self.games[g] = fresh(self.aux, self.rule_flags, self.format);
             } else {
                 self.games[g].tent = Default::default();
             }
