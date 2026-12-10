@@ -1216,7 +1216,7 @@ def test_round_format_streaming_rejects_history_options(fixture_games):
 
 
 def test_round_format_live_rejects_history_options():
-    live = X.Live(1, format="round")
+    live = X.LiveTokenizer(1, format="round")
     with pytest.raises(ValueError, match="history"):
         live.tokens(0, 0, drop_rounds=1)
 
