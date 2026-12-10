@@ -464,3 +464,27 @@ Compile took about 4 min at low GPU use, after which the GPU sat at about 97%. T
 The turn_action through call_red columns are val accuracies. At step 400 the predicted rates versus the human rates were:
 riichi 0.41 / 0.37, call 0.11 / 0.18, pass 0.85 / 0.78. `kan_select` had 0 weighted decisions in val: a choice between
 two or more kans is rare, and a single-kan decision is forced.
+
+## 12. Experiments (2026-12-10)
+
+All runs use `configs/round_proxy.toml` (proxy width, dense looped core, 3,051 steps × 32,768 tokens = 100M tokens, LR 4e-3)
+unless noted. The values are val joint NLL; for the definition see §11.5. Run directories are under `~/RoboIchi/runs/`.
+
+| run | change | val joint NLL | turn_action / discard / response acc | riichi pred / human | call pred / human |
+|---|---|---|---|---|---|
+| `round_proxy_scratch` | none (all 4 seats per round) | **0.6000** | 0.837 / 0.729 / 0.916 | 0.374 / 0.372 | 0.148 / 0.178 |
+| `round_proxy_nonext` | next-token head off (`w_next_* = 0`) | 0.6174 | 0.837 / 0.724 / 0.911 | 0.383 / 0.372 | 0.145 / 0.178 |
+
+- **The next-token head helps.** Without it, val NLL is 0.017 worse at the end, and the gap holds along the whole
+  curve (step 305: 1.094 vs 1.112; step 1,525: 0.711 vs 0.732). Keep it.
+- **Gap to the game format.** The game-format dense proxy at the same 100M tokens reached val policy NLL 0.5432
+  (`docs/plans/tuning_results.md` §10.4), 0.057 below `round_proxy_scratch`. The validation sets differ (game: one
+  random seat over 16 fixed batches; round: all 4 seats), so the comparison is approximate, but the gap is too large to be
+  noise.
+  - **Leading suspect: data coverage.** With all 4 seats per round, 100M tokens cover about 33k games. The game format
+    with one random seat covers about 146k games. The 4 views of a round share every public event, so they are largely
+    redundant. Control run queued: `round_proxy_seat1` (`data.seat = random`, one seat per game).
+  - **Other candidates:** the cross-round context that the game format has and the round format drops (scores
+    history, opponents' earlier play); the factored heads versus one flat softmax.
+- **Crashes.** `round_proxy_nonext` crashed twice with `Aborted (core dumped)` (rc 134), the known CUDA fault, and
+  resumed both times. The supervisor's first `.log` write fails before the run directory exists; this is harmless.
