@@ -238,7 +238,8 @@ has the same keys and values as before (no `cat` / `round_offsets` / ... keys), 
   Also `Tokenizer(seat=s, format="round", tonpuusen=False)` (streaming) and `LiveTokenizer(n_games, aux, rule_flags,
   format="round")` (player views only; its omniscient view stays game format). `tokens(..., dragon_rot=...)` on both.
 - Errors (`ValueError`): `omniscient=True` with `format="round"` (TODO: critic view, absolute seats, later work);
-  `drop_rounds > 0` or `history_dropout > 0` in round format; `max_len` is ignored (cut rounds in the dataset).
+  `drop_rounds > 0` or `history_dropout > 0` in round format (`tokenize_game`; also `drop_rounds > 0` in
+  `Tokenizer.tokens` / `LiveTokenizer.tokens`); `max_len` is ignored (cut rounds in the dataset).
 - Helpers exposed: `rot_tile(t, r)`, `rot_mask(m, r)`, `ladder_class(scores, dealer, first_dealer, honba, kyotaku,
   winner, victim, case)` (case 0 ron off victim, 1 ron off a third player, 2 tsumo; absolute seats), constants
   `CAT_SIZE` (10), `FLAG_UPDATE` (8192), `KINDS["SEAT"]` (21).
@@ -271,7 +272,9 @@ Round outcome labels (`aux_outcome`, with `aux=True`) are as in the game format.
   `SEAT`). Both only on `SEAT` tokens. `ROUND_START` numerics are all zero. Gameplay tokens (including
   `RIICHI_ACCEPTED`) only carry tiles left (13), turn (14), dora count (19), aka count (20).
 - Hand vector: zero on `ROUND_START` and `SEAT`; on every other token it is the hand after that token, so the first
-  `DORA` carries the starting hand.
+  `DORA` carries the starting hand. This includes a `RIICHI_ACCEPTED` that follows our own chi / pon of that riichi
+  discard (post-call hand, see 11.6).
+- `dec_class` `ALL_LAST` follows `tonpuusen` (E4+ for tonpuusen, S4+ for hanchan).
 
 ### 10.4 `cat` slots
 
@@ -416,10 +419,18 @@ not part of the ACT_CHI / ACT_PON `meld` (it is `tile`).
 
 ### 11.6 Tokenizer notes found while building this
 
-- On `RIICHI_ACCEPTED` the hand can be stale: when the riichi discard was called (chi / pon) by us, the stream is
-  `... ACT_CHI, RIICHI_ACCEPTED, SEAT x4, ACT_DISCARD` and the `RIICHI_ACCEPTED` hand is the pre-call hand (13 tiles
-  instead of 11). The decision then sits on the last `SEAT` token. Harmless here (targets read the hand from the token before
-  the `SEAT` block, `ACT_CHI`), but the model sees a `RIICHI_ACCEPTED` hand that violates "hand after that token".
+- On `RIICHI_ACCEPTED` the hand used to be stale: when the riichi discard was called (chi / pon) by us, the stream is
+  `... ACT_CHI, RIICHI_ACCEPTED, SEAT x4, ACT_DISCARD`; the `RIICHI_ACCEPTED` event row arrives before the call row, so
+  the token had the pre-call hand (13 tiles instead of 11). **Fixed (round format only):** when the call row arrives the
+  `RIICHI_ACCEPTED` token(s) after the pending `ACT_CHI` / `ACT_PON` get the post-call hand, so every token's hand is
+  the hand after all events up to and including it. The game format keeps the old (pre-call) hand on that token because
+  changing it would change the game format's bytes. `roboichi/model/actions.py` is unaffected: `hand_source` skips
+  `SEAT` / `RIICHI_ACCEPTED` and reads the `ACT_CHI` / `ACT_PON` hand, which is the same post-call hand (and it still
+  has to skip `RIICHI_ACCEPTED` for the game format).
+- The `ALL_LAST` decision class now follows `tonpuusen` (E4 and later) like the `ROUND_START` end-condition category
+  (was hanchan-only, S4 and later); Rust and the Python reference.
+- Streaming `Tokenizer.tokens()` and `LiveTokenizer.tokens()` raise `ValueError` for `drop_rounds > 0` in round format
+  (they have no `history_dropout` argument); `max_len` is ignored in round format on every entry point.
 - `dec_pos` is `uint16` and `n_dropped_rounds` / `pos_shift` are still emitted in round mode (zeros); the dataset ignores them.
 
 ### 11.7 What the arena agent will need

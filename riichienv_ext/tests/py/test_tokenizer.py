@@ -1294,7 +1294,14 @@ def test_round_format_tokens_equal_game_format_gameplay(fixture_games):
             mb = ~np.isin(kb, list(GAME_ONLY_KINDS | {K["ROUND_START"]}))
             assert ma.sum() == mb.sum(), (g, s)
             for name in ("kind", "actor", "target", "tile", "tile2", "sub", "round_idx", "turn", "flags", "meld", "hand"):
-                assert np.array_equal(a[name][ma], b[name][mb]), (g, s, name)
+                x, y = a[name][ma], b[name][mb]
+                if name == "hand":
+                    # the one intended difference: a RIICHI_ACCEPTED after our own call has the post-call hand in the
+                    # round format (the game format keeps the pre-call hand there)
+                    kk = b["kind"][mb]
+                    after_call = (kk == K["RIICHI_ACCEPTED"]) & np.isin(np.roll(kk, 1), [K["ACT_CHI"], K["ACT_PON"]])
+                    x, y = x[~after_call], y[~after_call]
+                assert np.array_equal(x, y), (g, s, name)
             assert np.array_equal(a["numeric"][ma][:, keep_num], b["numeric"][mb][:, keep_num])
             # the DORA token carries the starting hand of the game format's ROUND_START... which has the hand too
             rs = np.flatnonzero(kb == K["ROUND_START"])
