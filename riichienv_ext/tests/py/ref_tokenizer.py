@@ -367,7 +367,13 @@ class Ref:
                 self.scores[a] -= 1000
                 self.kyotaku += 1
                 if self.round_fmt:
-                    self.emit(K_RIICHI_ACC, i, actor=self.rel(a), cat=[min(self.kyotaku, 8)] + [NONE] * (CAT_N - 1))
+                    # our call of this riichi discard follows as the next event row, but its ACT_CHI / ACT_PON token
+                    # (decision-driven streams) is already in the sequence: the hand is the one after the call
+                    nxt = E[i + 1] if i + 1 <= r1 else None
+                    called = (self.has_decs and nxt is not None and nxt[0] in CALLS and nxt[1] == self.seat
+                              and not self.omni)
+                    self.emit(K_RIICHI_ACC, i, hand_at=i + 1 if called else None, actor=self.rel(a),
+                              cat=[min(self.kyotaku, 8)] + [NONE] * (CAT_N - 1))
                     self.seat_tokens(i, update=True)
                 else:
                     self.emit(K_RIICHI_ACC, i, actor=self.rel(a), num="riichi_acc")

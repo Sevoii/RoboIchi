@@ -1200,6 +1200,31 @@ def test_round_format_rejects_history_and_omniscient(fixture_games):
         X.tokenize_game(game, seat=0, format="nope")
 
 
+def test_round_format_riichi_accepted_hand_is_post_call(fixture_games):
+    """Every token's hand is the hand after the events up to it: a RIICHI_ACCEPTED that follows our call of that riichi
+    discard carries the post-call hand (the game format keeps the pre-call hand)."""
+    n_called = n_all = 0
+    for g in range(0, 50):
+        for s in range(4):
+            o = rtok(fixture_games[g], s)
+            g_out = tok(fixture_games[g], s)
+            k, h = o["kind"], o["hand"]
+            for i in np.nonzero(k == K["RIICHI_ACCEPTED"])[0]:
+                prev = i - 1
+                assert k[prev] != K["SEAT"] and k[prev] != K["ROUND_START"]
+                assert (h[i] == h[prev]).all(), (g, s, i)  # unchanged since the last hand-carrying token
+                n_all += 1
+                if k[prev] in (K["ACT_CHI"], K["ACT_PON"], K["ACT_KAN_SELECT"]):
+                    n_called += 1
+                    assert h[i].sum() == h[prev].sum()
+            # the game format is untouched: it still has the pre-call hand there
+            gk, gh = g_out["kind"], g_out["hand"]
+            for i in np.nonzero(gk == K["RIICHI_ACCEPTED"])[0]:
+                if gk[i - 1] in (K["ACT_CHI"], K["ACT_PON"]):
+                    assert (gh[i] != gh[i - 1]).any()
+    assert n_all > 20 and n_called > 0
+
+
 def test_round_format_streaming_rejects_history_options(fixture_games):
     game = fixture_games[0]
     t = X.Tokenizer(seat=0, format="round")

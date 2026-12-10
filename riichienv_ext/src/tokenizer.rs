@@ -1263,6 +1263,17 @@ impl Tokenizer {
                 } else if p.kind == PKind::Chi {
                     t.sub = chi_type(ev.pai, &cons);
                 }
+                if self.round_fmt() {
+                    // round format: our call of a riichi discard is followed by the `RIICHI_ACCEPTED` event row
+                    // *before* this call row, so that token was pushed with the pre-call hand; every token's hand is
+                    // the hand after the events up to and including it, so refresh it (the game format keeps its
+                    // historical bytes)
+                    for j in p.tok + 1..self.toks.len() {
+                        if self.toks[j].kind == kind::RIICHI_ACCEPTED {
+                            self.toks[j].hand = hand;
+                        }
+                    }
+                }
             }
             Some(p) => return err(format!("call row while action {:?} is pending", p.kind)),
             None => {
