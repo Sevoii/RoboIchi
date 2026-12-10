@@ -511,3 +511,19 @@ norm); its embeddings and heads start fresh.
 - **Crashes:** the CUDA fault (`Aborted`, rc 134) hit the warm run 7 times (about every 30-40 minutes) and the scratch
   run once. The supervisor resumed each time, so the results are not affected, but at base size the crash rate is high
   enough to cost about 10-15% of the wall-clock (each crash loses up to 500 steps plus a recompile).
+
+### 12.2 Coverage control and LR sweep at proxy size (2026-12-10)
+
+| run | change | val joint NLL |
+|---|---|---|
+| `round_proxy_scratch` | none (all 4 seats, LR 4e-3) | 0.6000 |
+| `round_proxy_seat1` | one random seat per game (`data.seat = random`) | 0.6040 |
+| `round_proxy_lr2e-3` | LR 2e-3 (AdamW and Muon) | **0.5901** |
+| `round_proxy_lr8e-3` | LR 8e-3 | 0.6632 |
+
+- **Coverage is not the cause of the gap to the game format.** One seat per game (about 4× more distinct games) lands
+  at 0.604, the same as all four seats (0.600; its val set also uses one seat, so the two differ slightly). The 0.05 gap to
+  the game-format proxy (0.543) remains unexplained. The remaining candidates are the cross-round context, the factored
+  heads, or a difference in what the two NLLs measure.
+- **LR:** 2e-3 beats 4e-3 by 0.010, and 8e-3 is clearly worse (0.663). The optimum is at or below 2e-3; 1e-3 has not been
+  tried.
