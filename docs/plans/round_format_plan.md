@@ -488,3 +488,26 @@ unless noted. The values are val joint NLL; for the definition see §11.5. Run d
     history, opponents' earlier play); the factored heads versus one flat softmax.
 - **Crashes.** `round_proxy_nonext` crashed twice with `Aborted (core dumped)` (rc 134), the known CUDA fault, and
   resumed both times. The supervisor's first `.log` write fails before the run directory exists; this is harmless.
+
+### 12.1 Warm start vs scratch at base size (2026-12-10)
+
+`configs/round_base.toml` (base width, dense looped core, 65,536 tokens/step, LR as base), 3,000 steps (197M tokens), eval
+every 500. The warm run copies the 38 trunk tensors of `base_dense_1ep/ckpt_00043150_00043150` (prelude, core, coda, final
+norm); its embeddings and heads start fresh.
+
+| step | warm (raw / EMA) | scratch (raw / EMA) |
+|---|---|---|
+| 500 | 1.032 / 1.562 | 0.811 / - |
+| 1,000 | 0.879 / 1.246 | 0.687 / - |
+| 2,000 | 0.725 / 0.930 | 0.588 / - |
+| 3,000 | 0.673 / 0.747 | **0.549 / 0.560** |
+
+- **The warm start hurts, at every eval.** At step 3,000 it is 0.124 behind (raw), and the gap only narrows from 0.22 to
+  0.12 over the run. A plausible reason is that the copied trunk expects the old embedding statistics, while the fresh
+  embeddings and heads, trained at full LR, first push the trunk away from what it had learned. Final accuracies, warm vs
+  scratch: turn_action 0.820 vs 0.858, discard 0.705 vs 0.750, response 0.907 vs 0.926.
+- **Decision: train round models from scratch**, which is what the user leaned toward. A gentler warm start (frozen trunk
+  for a few hundred steps, or a lower LR for the trunk) is possible but not worth the time given this gap.
+- **Crashes:** the CUDA fault (`Aborted`, rc 134) hit the warm run 7 times (about every 30-40 minutes) and the scratch
+  run once. The supervisor resumed each time, so the results are not affected, but at base size the crash rate is high
+  enough to cost about 10-15% of the wall-clock (each crash loses up to 500 steps plus a recompile).
