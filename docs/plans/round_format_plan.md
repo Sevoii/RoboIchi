@@ -449,3 +449,18 @@ skipped without reading them"): joint NLL 1.893 -> 1.673 (train), val joint NLL 
 (step 6); val head accuracies at step 4 turn_action / discard / response / discard_copy / call_red = 0.664 / 0.302 / 0.769 /
 0.929 / 0.5 (untrained model: it predicts pass for every response). 1,179 rounds kept, 5 without a decision, none too long.
 Test suite: 376 passed, 19 skipped (the skips are pre-existing and need data / tools that are absent).
+
+### 11.9 GPU smoke (2026-12-10, e536c98, `configs/round_proxy.toml`, compiled, RTX 3060, 400 steps)
+
+Compile took about 4 min at low GPU use, after which the GPU sat at about 97%. Throughput was 120-160k padded tokens/s at
+32,768 tokens per step, about 0.3 s per step. The step-200 and step-400 checkpoints and best exports were written to
+`runs/round_smoke_gpu`.
+
+| step | val joint NLL | turn_action | discard | response | discard_copy | call_red |
+|---|---|---|---|---|---|---|
+| 200 | 1.147 | 0.732 | 0.536 | 0.860 | 0.862 | - |
+| 400 | 0.955 | 0.768 | 0.610 | 0.878 | 0.861 | 0.943 |
+
+The turn_action through call_red columns are val accuracies. At step 400 the predicted rates versus the human rates were:
+riichi 0.41 / 0.37, call 0.11 / 0.18, pass 0.85 / 0.78. `kan_select` had 0 weighted decisions in val: a choice between
+two or more kans is rare, and a single-kan decision is forced.
