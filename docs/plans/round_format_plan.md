@@ -317,3 +317,124 @@ refresh tokens are dropped (hand, flags, decisions, outcome labels); structure /
 independent Python version on 30,000 random tables, plus hand-computed cases in `src/ladder.rs`); ryuuiisou
 (synthetic games incl. a pon); dragon rotation (exhaustive tile / mask maps, whole-game equality with a rotated
 input, composition with suit swaps, both formats).
+
+## 11. As built: Python side (2026-12-10)
+
+Select the new path with config: `model.format = "round"` and `data.format = "round"` (must match; stored in the saved
+config / `config.json`, a missing key means `"game"`). The game format is untouched: same parameters, same stream
+(checks for `block_games` / `dragon_rot` are ignored for it), `base_dense_1ep` loads as before. The arena agent
+rejects round-format checkpoints for now (see 11.7).
+
+### 11.1 Files
+
+| file | what |
+|---|---|
+| `roboichi/model/actions.py` | the one shared module: legality per head, targets from decision rows, head outputs -> Mortal-46 / environment action |
+| `roboichi/data/pretrain.py` | `PretrainDataset(format="round", block_games=, dragon_rot=)`, block shuffle, `POS` cursor, drop counters |
+| `roboichi/model/{config,embed,heads,model,loss}.py` | `format`, `cat` embedding, round heads, masked logits, per-head loss, joint NLL, rates |
+| `roboichi/train/pretrain.py` | config keys, eval, best selection on joint NLL, `init_from`, stream-identity guard |
+| `configs/round_proxy.toml`, `configs/round_base.toml` | copies of proxy / base with the round keys |
+| `tests/round/` | actions, dataset, model / loss / trainer (CPU smoke, resume, warm start) |
+
+### 11.2 Config keys
+
+- `model.format = "round"`.
+- `data.format = "round"`, `data.seat` (`"all"` = every (round, seat); default of the round configs), `data.max_len = 128`
+  (rounds longer than this are dropped and counted, never truncated), `data.block_games = 64`, `data.dragon_rot = "random"`
+  (`0|1|2|null`; train only), `data.suit_perm`, `data.tokens_per_batch`, `data.bucket_size`, `data.pad_to_multiple = 16`
+  (64 would pad a 75-token round to 128). `history_dropout` is ignored.
+- `loss.w_turn_action = 1`, `w_discard = 1`, `w_response = 1`, `w_kan_select = 0.5`, `w_discard_copy = 0.2`,
+  `w_call_red = 0.2`; aux weights as in `base.toml`; `w_next_kind / actor / tile = 0` switches the next-token head off
+  (the trainer then does not even compute it); `w_q > 0` raises `NotImplementedError` (no Q targets yet).
+- `train.init_from = "<checkpoint>"` (run dir, export dir, checkpoint dir or `model.safetensors`): copies only the trunk
+  (`backbone.prelude / core / coda / norm / loop_embed`) through `load_state_dict`; embeddings (incl. `cat_table`) and
+  heads stay fresh; shape mismatches raise. Ignored on `--resume`.
+- `data.format`, `block_games`, `dragon_rot` are part of the data-stream identity (resume guard); checkpoints written before
+  them count as `game / 64 / "random"`.
+
+### 11.3 Samples and the resumable block shuffle
+
+- One sample per (round, seat): the whole-game tokenization (`format="round"`, per (game, seat) seed -> suit permutation
+  and dragon rotation) is cut with `round_offsets`; `dec_pos` becomes round-local; arrays `dec_round`, `round_offsets`,
+  `ryuuiisou` are consumed. Dropped (counted in `PretrainDataset.drop_stats()`, logged as `data/rounds_*`): ryuuiisou
+  rounds (flag computed before augmentation), rounds longer than `max_len`, rounds without a decision.
+- Block shuffle: the shard's game order is the existing per-(seed, epoch, shard) permutation; block `b` = games
+  `[b*K, (b+1)*K)` of it, its samples (all seats, all rounds) are permuted with an RNG seeded from
+  `(seed, epoch, shard, block)`. A cursor offset is `(block ordinal << 20) | index in the block`; the block ordinal counts
+  `ceil(games / K)` blocks per shard along the worker's shard list, so `iter_from` skips whole blocks by arithmetic and
+  regenerates only the block it lands in. Every sample carries the offset that follows it (`_pos`; the last sample of a
+  block points at the start of the next one) and `_BucketedBatches` uses it instead of `offset += len(window)`. The
+  cursor / placeholder / replay fallback chain of the trainer is unchanged; the batch stream after a resume is
+  bit-identical (tests: `iter_from`, placeholders, cursors with 0 / 2 / 3 workers, and a trainer resume with workers).
+- Validation: split by game as before; fixed order (no shuffle), no augmentation, seats from `data.seat`.
+
+### 11.4 Heads, targets and legality (`roboichi/model/actions.py`)
+
+Mortal-46 (verified against the data): 0-33 discard type, 34-36 red 5m/5p/5s, 37 riichi, 38/39/40 chi low/mid/high (low =
+the called tile is the lowest; the consumed tiles are `+1,+2`, `-1,+1`, `-2,-1`), 41 pon, 42 kan / daiminkan, 43 agari,
+44 kyuushu, 45 pass. A non-`kan_select` row is a response iff mask bit 45 is set, else a turn row; the called tile is
+not part of the ACT_CHI / ACT_PON `meld` (it is `tile`).
+
+| head | applies to | options / label |
+|---|---|---|
+| `turn_action` | turn rows whose mask offers something besides discards | discard, riichi, tsumo, kan, kyuushu (5 legal bits) |
+| `discard` | turn rows whose label is a discard (also after riichi / after a call) | 34 types; a red-5 mask bit counts for its type |
+| `discard_copy` | same rows | 4 bit logits: red 5m, 5p, 5s, tsumogiri. `red_k` applies when the discard is the 5 of suit k, the type is legal and the hand holds both a red and a normal copy; label = red discarded. `tsumogiri` applies when the discarded exact tile is the drawn tile (SELF_DRAW, or the one before ACT_RIICHI) and a second identical (type and redness) copy is in the hand; label = ACT_DISCARD tsumogiri flag |
+| `response` | rows with bit 45 | pass, chi low, chi mid, chi high, pon, daiminkan, ron (7 legal bits) |
+| `call_red` | response rows labelled chi / pon when the call could be made with or without a red 5 from the hand (chi: the needed 5 has a red and a normal copy; pon: two normals and a red+normal combination exist) | 4 logits, one per call variant; the labelled variant's logit is trained; label = the meld holds a red 5 |
+| `kan_select` | rows with `dec_kan_select` | 34 types (unchanged) |
+
+- Hand at a decision = hand of the last token before the position that is not `SEAT` / `RIICHI_ACCEPTED` (`hand_source`).
+- Weights: `dec_hw[:, head]` = the flat `dec_weight` (all-last / curated-hard / Mortal-hard 2x, forced 0, max across
+  classes) where the head applies and has at least 2 legal options (discard: 2 legal types), else 0. A flat-forced decision
+  is forced in every head. `discard_copy` / `call_red` apply wherever a bit applies.
+- Head output -> action (arena side): `turn_flat`, `response_flat`, `discard_flat`, `choose_discard` (greedy discard + red /
+  tsumogiri preference from the copy logits, only effective where the copy exists), `head_legal`, `copy_red_legal`,
+  `tsumogiri_legal`, `call_red_legal`.
+- Deviations from the plan text: `discard_copy` has one red logit per suit (4 logits, not 2) and `call_red` one logit per
+  call variant (4 logits), so the logit does not have to guess which 5 / which chi is meant.
+
+### 11.5 Model, loss and metrics
+
+- `cat` embedding: one table with a row range per (kind group, slot) (`CAT_GROUPS` in `embed.py`: ROUND_START 6 slots,
+  SEAT 10 slots, RIICHI_ACCEPTED 1 slot); 255 / out-of-range values contribute nothing; the `SEAT` kind and the `UPDATE` flag
+  (bit 13, already inside the 16 flag bits) need no new tables. `reveal` stays (all zero in the round format).
+- Heads on the shared trunk (round mode only; the game model keeps `policy` / `q`): `turn_action 5`, `discard 34`,
+  `discard_copy 4`, `response 7`, `call_red 4`, `kan_select 34`, one Q head per policy head (`heads.q.<name>`, unused
+  with `w_q = 0`), aux heads unchanged. Logits are masked with the legal sets; a row where a head does not apply is left
+  untouched and ignored by the loss.
+- Loss: `total = sum_h w_h * mean_h + aux`, `mean_h` = weighted mean over the head's own decisions (window denominators for
+  gradient accumulation, like the game format). `loss/policy` = the head part of the total, `loss/<head>`, `loss/acc_<head>`,
+  `loss/joint_nll`, `loss/joint_nll_full`.
+- Joint NLL (`joint_nll`) = per decision the sum of the factored NLLs `turn_action + discard + red bit + response +
+  kan_select` under the flat weights, i.e. what the old 46-way policy NLL measures (the flat action already separates red
+  discards, not tsumogiri or call reds). `joint_nll_full` adds the tsumogiri bit and `call_red`.
+- Eval (`val/...`): `joint_nll` (also written as `policy_nll`, which the best-checkpoint selection reads), `joint_nll_full`,
+  per head `<head>_nll`, `<head>_acc`, `<head>_n` (decisions with weight > 0), `riichi / call / pass _rate_pred / _rate_human /
+  _n` (over decisions that offer the choice; call = chi / pon / daiminkan, pass over responses with >= 2 options), aux terms,
+  MoE statistics as before.
+
+### 11.6 Tokenizer notes found while building this
+
+- On `RIICHI_ACCEPTED` the hand can be stale: when the riichi discard was called (chi / pon) by us, the stream is
+  `... ACT_CHI, RIICHI_ACCEPTED, SEAT x4, ACT_DISCARD` and the `RIICHI_ACCEPTED` hand is the pre-call hand (13 tiles
+  instead of 11). The decision then sits on the last `SEAT` token. Harmless here (targets read the hand from the token before
+  the `SEAT` block, `ACT_CHI`), but the model sees a `RIICHI_ACCEPTED` hand that violates "hand after that token".
+- `dec_pos` is `uint16` and `n_dropped_rounds` / `pos_shift` are still emitted in round mode (zeros); the dataset ignores them.
+
+### 11.7 What the arena agent will need
+
+- Round contexts: reset the token stream at every round (`ROUND_START`, 4 x `SEAT`, `DORA`, ...), keep a KV cache inside a
+  round only; `LiveTokenizer(format="round")` gives the player-view tokens.
+- Run the round model, take head outputs at the decision position, and convert with `roboichi.model.actions`: build the head
+  legal sets with `head_legal` from the environment's Mortal-46 mask, pick `turn_action` (when applicable) -> `discard` ->
+  `choose_discard` for the exact tile, `response`, `kan_select`; `call_red` / tsumogiri are preferences the simulator may
+  ignore for now. `load_model` raises `NotImplementedError` for `format="round"` checkpoints until this exists.
+
+### 11.8 CPU smoke (2026-12-10, `configs/round_proxy.toml`, proxy preset, dense core, shard sample, 2 workers)
+
+4 steps of 8,192 tokens, eval every 2, then `--resume --allow-config-change` to step 6 ("resume: loader cursors, 12 batches
+skipped without reading them"): joint NLL 1.893 -> 1.673 (train), val joint NLL 1.704 (step 2), 1.619 (step 4), 1.610
+(step 6); val head accuracies at step 4 turn_action / discard / response / discard_copy / call_red = 0.664 / 0.302 / 0.769 /
+0.929 / 0.5 (untrained model: it predicts pass for every response). 1,179 rounds kept, 5 without a decision, none too long.
+Test suite: 376 passed, 19 skipped (the skips are pre-existing and need data / tools that are absent).
