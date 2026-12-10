@@ -527,3 +527,14 @@ norm); its embeddings and heads start fresh.
   heads, or a difference in what the two NLLs measure.
 - **LR:** 2e-3 beats 4e-3 by 0.010, and 8e-3 is clearly worse (0.663). The optimum is at or below 2e-3; 1e-3 has not been
   tried.
+
+### 12.3 Four-block looped core (2026-12-10)
+
+`round_proxy_core4` (`model.n_core = 4`, otherwise `round_proxy` at LR 4e-3) reached val joint NLL **0.5997**, against
+0.6000 for `round_proxy_scratch`. The curves match within 0.004 at every eval. At proxy size, 4 core blocks bring
+nothing for their ~1.3× compute, so the core stays at 2 blocks.
+
+The queue was stopped here so the CUDA crashes could be investigated first. The unfinished runs are the two WhiteMatter
+runs, LR 1e-3, and a 2× token batch. The crash evidence so far: every one of about 40 crashes came under sustained full
+load (98-100% use, 74-77 °C, 150-168 W against the 170 W limit, ~1,930 MHz), in both compiled and eager modes, at both
+sizes. Windows logged no `nvlddmkm`, TDR or WHEA event. The driver is 610.88; torch is 2.10 with CUDA 13.0.
