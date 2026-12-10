@@ -245,7 +245,7 @@ rows / pass tokens are produced and our other ACT tokens are synthesised from ou
 | `suit_perm` | `None`, a permutation `(0,1,2)` (`perm[old_suit] = new_suit`, suits m,p,s) or `"random"` (needs `seed` for reproducibility) |
 | `drop_rounds` | drop that many earliest rounds (clamped so one round remains) |
 | `history_dropout`, `seed` | with probability p drop a random number (1..n-1) of earliest rounds; deterministic given `seed` |
-| `max_len` | length cap (default 2048): earliest whole rounds are dropped until the framed sequence fits (the last round is never split) |
+| `max_len` | length cap (default 2048): earliest whole rounds are dropped until the framed sequence fits (the last round is never split). Round format: ignored; `drop_rounds` / `history_dropout` > 0 raise `ValueError` in `tokenize_game`, `Tokenizer.tokens` and `Live.tokens` |
 | `extra_weights` | optional `uint8[n_decision_rows]` (all seats, shard order) weight hints, e.g. 2 for curated-hard / Mortal-hard; the recorded weight is `max(hint, computed)` and a forced decision always stays 0 |
 | `rule_flags` | caller bits (0xE000) copied into `GAME_START.flags` |
 

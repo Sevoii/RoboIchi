@@ -662,6 +662,8 @@ impl PyTokenizer {
     }
 
     /// Current sequence as a dict of numpy arrays (same layout as `tokenize_game`).
+    /// Round format has no history: `drop_rounds > 0` raises `ValueError` and `max_len` is ignored (cut rounds in the
+    /// dataset instead).
     #[pyo3(signature = (drop_rounds=0, max_len=2048, suit_perm=None, seed=None, dragon_rot=None))]
     fn tokens<'py>(
         &self,
@@ -672,6 +674,9 @@ impl PyTokenizer {
         seed: Option<u64>,
         dragon_rot: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if self.tk.config().format == Format::Round && drop_rounds > 0 {
+            return Err(PyValueError::new_err("format='round' has no history: drop_rounds must be 0 (max_len is ignored)"));
+        }
         let mut rng = seed.unwrap_or(1);
         let perm = parse_perm(suit_perm, &mut rng)?;
         let rot = parse_rot(dragon_rot, &mut rng)?;

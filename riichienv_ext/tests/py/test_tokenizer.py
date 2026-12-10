@@ -1135,6 +1135,25 @@ def test_round_format_equals_python_reference_aux_and_tonpuusen(fixture_games):
         assert (a["cat"][a["kind"] == K["ROUND_START"], 4] == 1).all()
 
 
+def test_round_format_tonpuusen_all_last_decision_label(fixture_games):
+    """ALL_LAST (dec_class bit 1) follows the game type: E4+ for tonpuusen, S4+ for hanchan."""
+    ALL_LAST = 1 << 1
+    seen_e4 = 0
+    for g in range(0, 12):
+        for s in range(4):
+            h = rtok(fixture_games[g], s)
+            t = rtok(fixture_games[g], s, tonpuusen=True)
+            assert_same(t, ref_tokenize(fixture_games[g], seat=s, format="round", tonpuusen=True), (g, s))
+            for out, first_last in ((h, 7), (t, 3)):
+                ridx = out["round_idx"][out["dec_pos"]]
+                got = (out["dec_class"] & ALL_LAST) != 0
+                assert (got == (ridx >= first_last)).all(), (g, s, first_last)
+            seen_e4 += int(((t["round_idx"][t["dec_pos"]] >= 3) & (h["round_idx"][h["dec_pos"]] < 7)).sum())
+            # only the label (and the weight derived from it) differ
+            assert (t["dec_target"] == h["dec_target"]).all()
+    assert seen_e4 > 0
+
+
 def test_round_format_golden_games_equal_reference():
     for name in golden.names():
         game = golden.load(name)
@@ -1179,6 +1198,27 @@ def test_round_format_rejects_history_and_omniscient(fixture_games):
         rtok(game, 0, history_dropout=0.5)
     with pytest.raises(ValueError, match="format"):
         X.tokenize_game(game, seat=0, format="nope")
+
+
+def test_round_format_streaming_rejects_history_options(fixture_games):
+    game = fixture_games[0]
+    t = X.Tokenizer(seat=0, format="round")
+    feed_game(t, game)
+    with pytest.raises(ValueError, match="history"):
+        t.tokens(drop_rounds=1)
+    # max_len is ignored in round format (no rounds are cut)
+    assert_same(t.tokens(max_len=16), t.tokens(), "max_len", skip=("n_dropped_rounds",))
+    assert_same(t.tokens(drop_rounds=0), rtok(game, 0), "ok", skip=("n_dropped_rounds",))
+    # game format still drops rounds
+    tg = X.Tokenizer(seat=0)
+    feed_game(tg, game)
+    assert tg.tokens(drop_rounds=1)["n_dropped_rounds"] == 1
+
+
+def test_round_format_live_rejects_history_options():
+    live = X.Live(1, format="round")
+    with pytest.raises(ValueError, match="history"):
+        live.tokens(0, 0, drop_rounds=1)
 
 
 def test_round_structure_and_offsets(fixture_games):

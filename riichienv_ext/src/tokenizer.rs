@@ -1814,9 +1814,11 @@ impl Tokenizer {
             0
         };
         let mut class = 0;
+        // all-last: the last regular round of the game type (S4 hanchan, E4 tonpuusen) and later
+        let last_wind = if self.cfg.tonpuusen { 0 } else { 1 };
         for (applies, bit) in [
             (mask.count_ones() == 1, FORCED),
-            (self.r.bakaze >= 2 || (self.r.bakaze == 1 && self.r.kyoku >= 4), ALL_LAST),
+            (self.r.bakaze > last_wind || (self.r.bakaze == last_wind && self.r.kyoku >= 4), ALL_LAST),
             (!a.kan_select && response && mask & (0x1f << 38) != 0, CALL),
             (!a.kan_select && mask & (1 << 37) != 0, RIICHI),
             (discard && (0..4).any(|seat| seat != me && in_riichi(seat)), PUSH_FOLD),

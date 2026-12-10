@@ -146,7 +146,8 @@ impl PyLive {
 
     /// Current sequence of (game, seat) (`seat=None`: omniscient) as in `tokenize_game`, plus `pos_shift`
     /// (`position in the output = position from observe() - pos_shift`). While a kan-select decision of that seat
-    /// is open the sequence ends with the tentative ACT_KAN.
+    /// is open the sequence ends with the tentative ACT_KAN. In round format `drop_rounds > 0` raises `ValueError`
+    /// and `max_len` is ignored.
     #[pyo3(signature = (game, seat=None, drop_rounds=0, max_len=2048, suit_perm=None, seed=None, dragon_rot=None))]
     fn tokens<'py>(
         &self,
@@ -160,6 +161,9 @@ impl PyLive {
         dragon_rot: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let tk = self.live.tokenizer(game, seat).map_err(err)?;
+        if tk.config().format == crate::tokenizer::Format::Round && drop_rounds > 0 {
+            return Err(PyValueError::new_err("format='round' has no history: drop_rounds must be 0 (max_len is ignored)"));
+        }
         let mut rng = seed.unwrap_or(1);
         let perm = parse_perm(suit_perm, &mut rng)?;
         let rot = parse_rot(dragon_rot, &mut rng)?;

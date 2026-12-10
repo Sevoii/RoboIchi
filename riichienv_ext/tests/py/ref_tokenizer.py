@@ -734,7 +734,8 @@ class Ref:
         legal = bool(mask >> 43 & 1)
         # record the decision (position = last token so far)
         pos = len(self.toks) - 1
-        all_last = self.bakaze >= 2 or (self.bakaze == 1 and self.kyoku >= 4)
+        last_wind = 0 if self.tonpuusen else 1
+        all_last = self.bakaze > last_wind or (self.bakaze == last_wind and self.kyoku >= 4)
         forced = bin(mask).count("1") == 1
         discard = not ks and mask & ((1 << 37) - 1) and p not in self.declared
         response = E[i][0] == DAHAI and E[i][1] != p
