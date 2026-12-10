@@ -538,3 +538,24 @@ The queue was stopped here so the CUDA crashes could be investigated first. The 
 runs, LR 1e-3, and a 2× token batch. The crash evidence so far: every one of about 40 crashes came under sustained full
 load (98-100% use, 74-77 °C, 150-168 W against the 170 W limit, ~1,930 MHz), in both compiled and eager modes, at both
 sizes. Windows logged no `nvlddmkm`, TDR or WHEA event. The driver is 610.88; torch is 2.10 with CUDA 13.0.
+
+### 12.4 LR 1e-3, per-decision head normalisation, crash diagnosis (2026-12-10)
+
+- **`round_proxy_lr1e-3`: 0.6121.** That is worse than 2e-3 (0.5901) and 4e-3 (0.6000), so the proxy LR optimum is near
+  2e-3: 1e-3 0.612, 2e-3 0.590, 4e-3 0.600, 8e-3 0.663.
+- **Rare heads are noisy.** Over steps 1,500-3,000 the training losses of `call_red` and `kan_select` jump by about their
+  own mean from one step to the next (`call_red` 0.29 ± 0.41, `kan_select` 0.05-0.08 ± 0.5-1.0), at every LR. A batch
+  holds only a handful of those decisions, and each head is divided by its own count. Discard (0.78 ± 0.024) is the
+  head that moves with LR.
+- **New option `loss.head_norm = "decisions"`** (commit 5b770fd): each head's weighted sum is divided by the weight of
+  all policy decisions in the batch (and window), so every decision counts equally, as in the flat 46-way policy.
+  Per-head metrics stay per-head means. The default `"head"` keeps the old behaviour. Runs queued: `round_proxy_hn_lr4e-3`
+  and `round_proxy_hn_lr8e-3`.
+- **Crash diagnosis with `CUDA_LAUNCH_BLOCKING=1`.**
+  - **The mechanism works here.** In a deliberate out-of-range gather, async mode blamed a later, harmless matmul
+    (`CUBLAS_STATUS_ALLOC_FAILED`); blocking mode raised at the gather itself (`device-side assert triggered`).
+  - **Cost:** about 0.56 s per proxy step, against about 0.4.
+  - **First run:** `round_proxy_lr1e-3` ran 28 minutes under blocking without a crash, which is too short to conclude
+    anything. All queued runs use blocking too.
+  - **Reading the next trace:** the same kernel every time means a software bug in that kernel; a different kernel
+    each time means the GPU or the driver/WSL layer.
