@@ -226,3 +226,94 @@ Compare per-head accuracy and joint NLL on the same validation set.
 - **`roboichi/train/pretrain.py`:** the new metrics.
 - **`roboichi/arena/model_agent.py`:** round contexts and head→action conversion, so a round-format model can play.
 - **Constraint:** clean room. Never open `libriichi/` or `mortal/`.
+
+## 10. As built (tokenizer side, 2026-12-09)
+
+Implemented in `riichienv_ext` (Rust + Python reference + parity tests). The game format is unchanged: its output
+has the same keys and values as before (no `cat` / `round_offsets` / ... keys), and the old tests pass untouched.
+
+### 10.1 API
+
+- `tokenize_game(game, seat=s, format="round", dragon_rot=None|0|1|2|"random", suit_perm=..., aux=..., tonpuusen=False)`.
+  Also `Tokenizer(seat=s, format="round", tonpuusen=False)` (streaming) and `LiveTokenizer(n_games, aux, rule_flags,
+  format="round")` (player views only; its omniscient view stays game format). `tokens(..., dragon_rot=...)` on both.
+- Errors (`ValueError`): `omniscient=True` with `format="round"` (TODO: critic view, absolute seats, later work);
+  `drop_rounds > 0` or `history_dropout > 0` in round format; `max_len` is ignored (cut rounds in the dataset).
+- Helpers exposed: `rot_tile(t, r)`, `rot_mask(m, r)`, `ladder_class(scores, dealer, first_dealer, honba, kyotaku,
+  winner, victim, case)` (case 0 ron off victim, 1 ron off a third player, 2 tsumo; absolute seats), constants
+  `CAT_SIZE` (10), `FLAG_UPDATE` (8192), `KINDS["SEAT"]` (21).
+
+### 10.2 Output arrays (round format; everything else as in the game format)
+
+Whole game in one call; token order per round `ROUND_START, SEAT x4, DORA, gameplay...`. No `GAME_START`, `GAME_END`,
+`ROUND_END`, `REVEAL`, `URA` (so `reveal` is all zero). Extra arrays:
+
+| key | dtype / shape | meaning |
+|---|---|---|
+| `cat` | u8 `[L, 10]` | per-kind categoricals, 255 = unused (below) |
+| `round_offsets` | u32 `[R+1]` | token start of every round, last entry = L |
+| `dec_round` | u32 `[D]` | round index of every decision |
+| `ryuuiisou` | bool `[R]` | the round was won (by anyone) with an all-green winning hand |
+
+`dec_pos` stays a position in the whole-game arrays; the round-local position is `dec_pos - round_offsets[dec_round]`.
+Round outcome labels (`aux_outcome`, with `aux=True`) are as in the game format. A decision keyed on a
+`RIICHI_ACCEPTED` (our call on a riichi discard) reads at the last of the 4 refreshed `SEAT` tokens.
+
+### 10.3 Token ids, flags, numerics
+
+- Kind `SEAT = 21` (appended; old ids unchanged, `COUNT = 22`, the model's kind vocabulary of 24 still fits).
+- Flag `UPDATE = 1 << 13` on the 4 `SEAT` tokens that follow a `RIICHI_ACCEPTED` (header `SEAT` tokens have it clear).
+- `SEAT.actor` = view-relative seat 0..3 (self, right, across, left); every other field of header tokens
+  (`tile`, `target`, `sub`, `meld`) is 255. `ROUND_START` has no `actor`/`tile`: the dora indicator is the next
+  `DORA` token. `round_idx` (E1..W4 as before) is set on every token.
+- Numerics (NUM_F stays 28): new `nf::SEAT_SCORE = 25` (that seat's absolute score / 1e5) and `nf::SEAT_GAP = 26`
+  ((that seat's score - ours) / 1e5, i.e. signed the other way round from the game format's gaps; 0 on our own
+  `SEAT`). Both only on `SEAT` tokens. `ROUND_START` numerics are all zero. Gameplay tokens (including
+  `RIICHI_ACCEPTED`) only carry tiles left (13), turn (14), dora count (19), aka count (20).
+- Hand vector: zero on `ROUND_START` and `SEAT`; on every other token it is the hand after that token, so the first
+  `DORA` carries the starting hand.
+
+### 10.4 `cat` slots
+
+| kind | slot: meaning |
+|---|---|
+| `ROUND_START` | 0 honba (0-8, 8 = 8+); 1 kyotaku on the table (0-8); 2 game-end condition (0 not last, 1 all-last, 2 extension round W1-W3, 3 final extension round W4); 3 dealer-leading flag (all-last and the dealer is ranked first); 4 game type (0 hanchan, 1 tonpuusen); 5 red fives on (always 1); 6-9 unused |
+| `SEAT` | 0 seat wind relative to the dealer (0 E, 1 S, 2 W, 3 N); 1 dealer flag; 2 first-dealer flag; 3 rank (0-3 = 1st-4th, ties by first-dealer seat order); 4-6 we-pass-them ladder (ron off them, ron off a third player, tsumo; classes 0-10); 7-9 they-pass-us ladder (they ron off us, ron off a third player, tsumo). Slots 4-9 are 255 on our own `SEAT` |
+| `RIICHI_ACCEPTED` | 0 kyotaku on the table after the stick (0-8); the rest 255 |
+| all other kinds | all 255 |
+
+Ladder class 0 means the passer is already ahead (for "they-pass-us": they are already ahead of us); see §2.2 for the
+rest. The ladder uses the round's dealer, honba and the riichi sticks currently on the table (including every stick
+accepted so far this round), the first dealer for ties.
+
+### 10.5 Assumptions
+
+- **Game-end condition.** Hanchan: S4 = all-last (1), W1-W3 = 2, W4 and anything later = 3. The shards do not say
+  whether a game is tonpuusen, so that is the caller's `tonpuusen=` option (default false = hanchan; with it,
+  E4 = all-last, S1-S3 = 2, S4+ = 3). All Houou training data is hanchan.
+- **First dealer** is derived from each round's dealer and number (`oya - (kyoku - 1) mod 4`), i.e. the East seat of the
+  first round; this is what breaks score ties everywhere (ranks, ladder).
+- **Dealer-leading flag** is set only in the all-last round (condition 1).
+- **Bust rule** is not encoded (constant).
+- **ryuuiisou** is detected from tiles only: every tile of the winning hand (concealed + melds + the winning tile) is
+  2s/3s/4s/6s/8s or the green dragon. Any win of the round counts (double ron). It is computed on the original tiles,
+  so dragon rotation does not change it (filter on it before augmenting).
+- **Dragon rotation** `dragon_rot = r` maps white -> green -> red `r` times everywhere tiles appear (`tile`, `tile2`,
+  `meld`, `hand`, `reveal`, dora indicators, decision targets, legal / wait mask bits 31-33). It commutes with the
+  suit permutation and with `dora_of`.
+
+### 10.6 Length scan
+
+1,260 games x 4 seats = 53,908 rounds-by-seat (random games from 14 of the 467 train shards): mean 74.6 tokens per
+round, p50 74, p90 105, p99 112, p99.9 117, max 123; **0 rounds exceed the cap of 128**, 6 exceed 120, 530 exceed 112.
+No sampled round was won with ryuuiisou (13,477 rounds).
+
+### 10.7 Tests
+
+`riichienv_ext/tests/py/test_tokenizer.py` (round format section): Rust == Python reference on the 50 fixture games x
+4 seats, the golden games and the shard sample; gameplay tokens identical to the game format once the header and
+refresh tokens are dropped (hand, flags, decisions, outcome labels); structure / offsets; hand vectors; `cat` and
+`SEAT` numerics against the shard rows; `SEAT` refresh after every riichi; streaming == batch; ladder (Rust vs an
+independent Python version on 30,000 random tables, plus hand-computed cases in `src/ladder.rs`); ryuuiisou
+(synthetic games incl. a pon); dragon rotation (exhaustive tile / mask maps, whole-game equality with a rotated
+input, composition with suit swaps, both formats).
