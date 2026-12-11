@@ -9,8 +9,7 @@ How the token stream reaches the model
 ``poll()`` does not carry token fields. They come from ``riichienv_ext.LiveTokenizer`` (one tokenizer per
 (game, seat), driven by ``VecEnv.poll(omniscient=True)``): ``observe(poll)`` returns the position of every pending
 decision and ``tokens(game, seat, max_len)`` rebuilds the *full prefix* of a seat's stream (there is no incremental
-export, so every decision costs O(sequence length) on the CPU for the export and again on the model; KV caching and a
-batched token export are the obvious later optimisations). The live tokenizer must see every poll and the final
+export). With KV caching enabled, the model processes only the unprocessed suffix. The live tokenizer must see every poll and the final
 merged answers, so the agent needs two calls per step::
 
     p = env.poll(omniscient=True)        # ModelAgent.needs_omniscient = True
@@ -133,6 +132,7 @@ class ModelAgent:
     amp          "bf16" | "fp16" | None (fp32) autocast for the forward pass.
     controlled   None | bool[n_games, 4] | callable(poll) -> bool[n_games, 4].
     max_len      token cap of the exported prefix (earliest rounds are dropped); default: the training ``data.max_len``.
+    kv_cache     reuse attention for dense eager inference.
     compile      wrap the model in ``torch.compile`` (dynamic shapes; off by default, mainly useful on CUDA).
     """
 
@@ -140,7 +140,8 @@ class ModelAgent:
 
     def __init__(self, checkpoint, device: Optional[str] = None, greedy: bool = True, temperature: Optional[float] = None,
                  batch_size: int = 64, amp: Optional[str] = "bf16", controlled=None, seed: int = 0,
-                 max_len: Optional[int] = None, compile: bool = False, skip_forced: bool = True, name: str = "ours"):
+                 max_len: Optional[int] = None, compile: bool = False, skip_forced: bool = True, name: str = "ours",
+                 kv_cache: bool = False):
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.model, self.mcfg, self.raw_config = load_model(checkpoint, self.device)
         self.checkpoint = str(checkpoint)
@@ -158,6 +159,9 @@ class ModelAgent:
         self.controlled = controlled
         self.skip_forced = skip_forced
         self.max_len = int(max_len or self.raw_config.get("data", {}).get("max_len", DEFAULT_MAX_LEN))
+        if kv_cache and (compile or self.mcfg.moe):
+            raise ValueError("KV caching requires a dense checkpoint and eager inference")
+        self._kv_cache = {} if kv_cache else None
         self._fwd = torch.compile(self.model, dynamic=True) if compile else self.model
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.feed = LiveFeed()
@@ -171,7 +175,12 @@ class ModelAgent:
 
     def act(self, poll) -> np.ndarray:
         t_all = time.perf_counter()
+        new_poll = self.feed._poll_id is not poll
         pos = self.feed.observe(poll)
+        if new_poll and self._kv_cache is not None:
+            for game in np.flatnonzero(poll["new_game"]):
+                for seat in range(4):
+                    self._kv_cache.pop((int(game), seat), None)
         n = int(poll["n_decisions"])
         out = np.full(n, -1, np.int16)
         if n == 0:
@@ -204,7 +213,11 @@ class ModelAgent:
                 samples.append(s)
             self.stats["t_tokens"] += time.perf_counter() - t0
             t0 = time.perf_counter()
-            out[todo] = self._decide(samples)
+            if self._kv_cache is None:
+                out[todo] = self._decide(samples)
+            else:
+                streams = [(int(gi[i]), int(se[i])) for i in todo]
+                out[todo] = self._decide_cached(samples, streams)
             self.stats["t_model"] += time.perf_counter() - t0
             self.stats["model_rows"] += len(todo)
             self.stats["kan_select"] += int(ksel[todo].sum())
@@ -212,6 +225,54 @@ class ModelAgent:
         return out
 
     # -- model -------------------------------------------------------------------------------------------------
+    @torch.inference_mode()
+    def _decide_cached(self, samples, streams):
+        order = sorted(range(len(samples)), key=lambda j: len(samples[j]["kind"]))
+        groups = {}
+        for j in order:
+            sample, stream = samples[j], streams[j]
+            shift = int(sample["pos_shift"][0])
+            stop = int(sample["dec_pos"][0]) + 1
+            tentative = bool(sample["dec_kan_select"][0])
+            old_shift, previous = self._kv_cache.get(stream, (shift, None))
+            start = 0 if previous is None else previous[0][0].size(2)
+            if old_shift != shift or start >= stop or not start:
+                start, previous = 0, None
+            groups.setdefault((start, stop, tentative), []).append((j, shift, previous))
+
+        logits = torch.full((len(samples), self.mcfg.n_actions), float("-inf"), device=self.device)
+        for (start, stop, tentative), rows in groups.items():
+            retain = stop - int(tentative)
+            for offset in range(0, len(rows), self.batch_size):
+                indices, shifts, histories = zip(*rows[offset:offset + self.batch_size], strict=True)
+                batch = {
+                    key: torch.from_numpy(np.stack([samples[j][key][start:stop] for j in indices])).to(self.device)
+                    for key in TOKEN_FIELDS if key in samples[indices[0]]
+                }
+                masks = torch.from_numpy(np.concatenate([samples[j]["dec_mask"] for j in indices]).view(np.int64))
+                previous = None
+                if start:
+                    previous = tuple(
+                        (torch.cat(keys), torch.cat(values))
+                        for keys, values in (zip(*layer, strict=True) for layer in zip(*histories, strict=True))
+                    ) if len(indices) > 1 else histories[0]
+                with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None):
+                    scores, saved = self.model.policy_cached(batch, previous, retain, masks.to(self.device), tentative)
+                for i, (j, shift) in enumerate(zip(indices, shifts, strict=True)):
+                    # A seat may keep its cache long after the other rows in the batch move on.
+                    cache = saved if len(indices) == 1 else tuple(
+                        (key[i:i + 1].clone(), value[i:i + 1].clone()) for key, value in saved
+                    )
+                    self._kv_cache[streams[j]] = (shift, cache)
+                logits[list(indices), :scores.size(-1)] = scores
+                self.stats["forward_batches"] += 1
+
+        result = np.empty(len(samples), np.int16)
+        for offset in range(0, len(order), self.batch_size):
+            indices = order[offset:offset + self.batch_size]
+            result[indices] = self._pick(logits[indices]).numpy()
+        return result
+
     @torch.inference_mode()
     def _decide(self, samples) -> np.ndarray:
         order = sorted(range(len(samples)), key=lambda j: len(samples[j]["kind"]))

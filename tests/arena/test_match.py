@@ -356,7 +356,7 @@ def _layout(hands, first_draw):
 KIND_ACT_KAN, KIND_ACT_KAN_SELECT = 16, 17
 
 
-def test_two_stage_kan_select_fixture(export_dir):
+def test_two_stage_kan_select_fixture(dense_export):
     import riichienv_ext as X
     hands = [[24] * 4 + [25] * 4 + [0, 0, 8, 9, 17],
              [0, 0, 3, 4, 10, 13, 16, 19, 22, 27, 28, 29, 30],
@@ -364,8 +364,10 @@ def test_two_stage_kan_select_fixture(export_dir):
              [33, 33, 26, 26, 23, 23, 30, 31, 32, 3, 4, 5, 6]]
     env = X.VecEnv(1, [], threads=1)
     env.start_game_from_round(0, _layout(hands, 18), [25000] * 4, 0, 0, 0, 0, seed=5)
-    ag = ModelAgent(export_dir, device="cpu", amp=None)
+    ag = ModelAgent(dense_export, device="cpu", amp=None)
+    cached = ModelAgent(dense_export, device="cpu", amp=None, kv_cache=True)
     ag.controlled = np.array([[True, False, False, False]])
+    cached.controlled = ag.controlled
     cap = []
     orig = ag._fwd
 
@@ -380,17 +382,23 @@ def test_two_stage_kan_select_fixture(export_dir):
     def step(p, actions):
         actions = np.asarray(actions, np.int16)
         ag.commit(actions)
+        cached.commit(actions)
         env.step(actions)
+
+    def compare(p):
+        expected = ag.act(p)
+        np.testing.assert_array_equal(cached.act(p), expected)
+        return expected
 
     # stage 1: the ordinary kan action (42) is available; commit it
     p = env.poll(omniscient=True)
-    out = ag.act(p)
+    out = compare(p)
     assert list(p["seat"]) == [0] and p["mask"][0] >> 42 & 1 and not p["kan_select"][0] and out[0] >= 0
     step(p, [42])
     # stage 2: kan-select row, two kannable tiles, tentative ACT_KAN is the last token
     p = env.poll(omniscient=True)
     n_before = len(cap)
-    out = ag.act(p)
+    out = compare(p)
     assert list(p["kan_select"]) == [True] and int(p["mask"][0]) == (1 << 24 | 1 << 25)
     assert len(cap) == n_before + 1, "the kan-select row must go through the model"
     batch, o = cap[-1]
@@ -399,11 +407,12 @@ def test_two_stage_kan_select_fixture(export_dir):
     assert pos == int(batch["attention_mask"][0].sum()) - 1 == len(live().tokens(0, 0)["kind"]) - 1
     logits = o["kan_select"][0].float()
     assert int(out[0]) == int(logits.argmax()) and int(out[0]) in (24, 25) and torch.isinf(logits[:24]).all()
+    assert cached._kv_cache[(0, 0)][1][0][0].shape[2] == pos
     tile = int(out[0])
     step(p, out)
     # next poll: the answered tile is part of the observed stream; the seat discards, an opponent (pon) answers
     p = env.poll(omniscient=True)
-    ag.act(p)
+    compare(p)
     tok = live().tokens(0, 0)
     ks = np.flatnonzero(tok["kind"] == KIND_ACT_KAN_SELECT)
     assert len(ks) == 1 and int(tok["tile"][ks[0]]) == tile and tok["kind"][ks[0] - 1] == KIND_ACT_KAN
@@ -411,11 +420,11 @@ def test_two_stage_kan_select_fixture(export_dir):
     low = int(p["mask"][0]) & -int(p["mask"][0])
     step(p, [low.bit_length() - 1])
     p = env.poll(omniscient=True)
-    out = ag.act(p)
+    out = compare(p)
     assert list(p["seat"]) == [1] and list(out) == [-1]  # opponent-owned row, not answered by the agent
     step(p, [45])  # merged array holds an action of another agent
     p = env.poll(omniscient=True)
-    ag.act(p)
+    compare(p)
     assert len(live().tokens(0, 0)["kind"]) > pos
 
 
@@ -458,13 +467,58 @@ def test_logit_bias_space_export_loads_in_arena(tmp_path):
     assert model_config_from_json(old).moe_bias_space == "score"
 
 
-def test_dense_core_export_loads_in_arena(tmp_path):
+@pytest.fixture
+def dense_export(tmp_path):
     cfg = {"model": {"preset": "tiny", "n_prelude": 1, "n_core": 1, "n_coda": 1, "n_loops": 2, "core_ffn": "dense"},
            "data": {"max_len": 2048}}
     model = MahjongModel(model_config_from_json(cfg))
     ckptio.export_model(tmp_path / "best_1", model.state_dict(), 1, cfg)
-    ag = ModelAgent(tmp_path / "best_1", device="cpu", amp=None)
+    return tmp_path / "best_1"
+
+
+def test_dense_core_export_loads_in_arena(dense_export):
+    ag = ModelAgent(dense_export, device="cpu", amp=None)
+    cfg = ag.raw_config
     assert ag.mcfg.core_ffn == "dense" and not ag.mcfg.moe
     assert not any(hasattr(f, "route_bias") for f in ag.model.modules())
     old = json.loads(json.dumps(cfg)); del old["model"]["core_ffn"]  # artifacts from before the option
     assert model_config_from_json(old).core_ffn == "moe"
+
+
+def test_cached_logits_match_after_window_shift_and_slot_reuse(dense_export):
+    plain = ModelAgent(dense_export, device="cpu", amp=None, max_len=200)
+    cached = ModelAgent(dense_export, device="cpu", amp=None, max_len=200, kv_cache=True)
+    original_act = cached.act
+    plain_pick = plain._pick
+    expected = []
+    shifts = []
+
+    def record(logits):
+        expected.extend(logits)
+        return plain_pick(logits)
+
+    def check(logits):
+        torch.testing.assert_close(logits, torch.stack(expected), rtol=1e-4, atol=2e-5)
+        return plain_pick(logits)
+
+    plain._pick, cached._pick = record, check
+
+    def act(poll):
+        expected.clear()
+        plain.controlled = cached.controlled
+        reference = plain.act(poll)
+        actual = original_act(poll)
+        np.testing.assert_array_equal(actual, reference)
+        shifts.extend(shift for shift, _ in cached._kv_cache.values())
+        return actual
+
+    cached.act = act
+    original_commit = cached.commit
+
+    def commit(actions):
+        plain.commit(actions)
+        original_commit(actions)
+
+    cached.commit = commit
+    play_match(env_factory(), {"ours": cached, "random": PollRandomAgent(3)}, "2v2", 1, seed=3, slots=1)
+    assert max(shifts) > 0
