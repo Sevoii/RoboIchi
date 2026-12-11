@@ -559,3 +559,52 @@ sizes. Windows logged no `nvlddmkm`, TDR or WHEA event. The driver is 610.88; to
     anything. All queued runs use blocking too.
   - **Reading the next trace:** the same kernel every time means a software bug in that kernel; a different kernel
     each time means the GPU or the driver/WSL layer.
+
+### 12.5 Per-decision normalisation results; the crashes are the WSL CUDA layer (2026-12-10)
+
+**Per-decision normalisation (`loss.head_norm = "decisions"`) is the new default for round runs.** Val joint NLL (the metric
+does not depend on `head_norm`, `loss.py` line 280):
+
+| run | tokens | val joint NLL | old normalisation |
+|---|---|---|---|
+| proxy, LR 2e-3 | 100M | 0.5397 (WSL compiled), 0.5394 (Windows eager) | 0.5901 |
+| **proxy, LR 4e-3** | 100M | **0.5361** | 0.6000 |
+| proxy, LR 8e-3 | 100M | 0.5460 | 0.6632 |
+| proxy, LR 4e-3, 65,536 tokens/step (1,526 steps, warmup 152) | 100M | 0.5578 | — |
+| **base, 3,000 steps, LR 2e-3** (`round_base3k_hn_win`, Windows eager) | 197M | **0.5084 (EMA 0.5141)** | 0.5493 (EMA 0.5604) |
+
+- **The gain holds at base size**: 0.041 better at the end and ahead at every eval (500: 0.700 vs 0.811; 1,000: 0.609 vs
+  0.687; 1,500: 0.566 vs 0.630; 2,000: 0.535 vs 0.588; 2,500: 0.517 vs 0.561).
+- **LR is no longer sensitive**: 2e-3 to 8e-3 span 0.011 (old normalisation: 0.073). The old per-head means gave rare,
+  noisy heads (`call_red`, `kan_select`) as much weight as discard.
+- **A 2x token batch loses on a fixed 100M budget** (0.558 vs 0.536): half the optimizer steps. Keep 32,768 per step for
+  the proxy; the base run keeps 65,536.
+- **Round vs game format**: at about 41M decisions the round base run is at 0.508, against 0.544 for the game-format main
+  run at 43.7M (§12.2). The round run's LR has fully decayed by then and the main run's had not, which favours round, but
+  not by 0.036. The user's condition (round must train the same or better) is met.
+- **WhiteMatter** (branch `wp/whitematter`, old normalisation, LR 4e-3): 0.6238, against 0.6359 for a plain 10-layer
+  transformer and 0.6000 for the looped model. It runs at ~10k tokens/s on the GPU in blocking mode, against ~150k for the
+  looped model. Not pursued (`docs/plans/whitematter_plan.md` on that branch).
+
+**The CUDA crashes come from the CUDA-on-WSL layer, not the GPU or our code.**
+
+| setting | training time | crashes |
+|---|---|---|
+| WSL, default (170 W, ~1,930 MHz) | many hours | about 1 per hour, more right after a (re)start |
+| WSL, `CUDA_LAUNCH_BLOCKING=1` | ~5 h (WhiteMatter, ~35% GPU, ~50 W) | 0 (GPU barely loaded: inconclusive) |
+| WSL, 140 W power cap | ~45 min | 5 (three within 2 min of a restart) |
+| WSL, core clock locked to 1,600 MHz | ~1 h | 3 (two within 2 min of a start) |
+| **Windows native, eager, same code and data** | **~3.7 h (two proxies + base 3k)** | **0** |
+
+- At WSL's rate, 3.7 h without a crash has a chance of about 2-3%. WSL eager runs crashed too (12-09), so it is not
+  compile.
+- Power and clock limits did not help; crashes cluster right after a start, when the most kernels load.
+- The WSL kernel log shows each crash only as a python SIGABRT capture (WSL's `dmesg -T` times run about 18 min fast),
+  with no dxg or GPU fault at those times. The WSLg compositor (weston, the other GPU client in the VM) segfaulted once
+  in the middle of the 17:09-17:14 burst.
+- Windows-native setup: the main Windows venv (torch 2.10.0+cu130, Python 3.13) with the `wp/rounds` code on
+  `PYTHONPATH`, the round extension built with maturin into a scratch target dir (the worktree's `third_party/RiichiEnv`
+  submodule is empty; the build points at the main repo's copy, same commit f5ac4a7), and the Windows data copy.
+  Speed: proxy ~105-110k tokens/s (WSL compiled ~150k), base ~27k (WSL compiled ~33k).
+- Options for the full run: train on Windows eager (works now, ~20% slower at base size); try torch.compile on Windows
+  via `triton-windows`; or update the NVIDIA driver / WSL and retest WSL.
