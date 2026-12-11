@@ -34,18 +34,34 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(cfg.d_model, (self.h + 2 * self.kv) * self.hd, bias=False)
         self.o = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
 
-    def forward(self, x, cos, sin):
+    def _project(self, x, cos, sin):
         B, L, _ = x.shape
         q, k, v = self.qkv(x).split([self.h * self.hd, self.kv * self.hd, self.kv * self.hd], dim=-1)
         q = q.view(B, L, self.h, self.hd).transpose(1, 2)
         k = k.view(B, L, self.kv, self.hd).transpose(1, 2)
         v = v.view(B, L, self.kv, self.hd).transpose(1, 2)
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        return apply_rope(q, cos, sin), apply_rope(k, cos, sin), v
+
+    def _attend(self, q, k, v, *, causal, mask=None):
+        B, _, L, _ = q.shape
         if self.kv != self.h:  # expand KV groups explicitly: enable_gqa falls off the fused kernels on some builds
             rep = self.h // self.kv
             k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
         return self.o(y.transpose(1, 2).reshape(B, L, -1))
+
+    def forward(self, x, cos, sin):
+        return self._attend(*self._project(x, cos, sin), causal=True)
+
+    def forward_cached(self, x, cos, sin, previous, retain, mask):
+        q, k, v = self._project(x, cos, sin)
+        if previous is not None:
+            k = torch.cat((previous[0], k), dim=2)
+            v = torch.cat((previous[1], v), dim=2)
+        y = self._attend(q, k, v, causal=previous is None, mask=mask)
+        # Own the first V projection rather than retaining the full packed QKV allocation.
+        saved = (k[:, :, :retain].contiguous(), v[:, :, :retain].contiguous())
+        return y, saved
 
 
 class SwiGLU(nn.Module):
@@ -360,6 +376,12 @@ class Block(nn.Module):
         return x + self.drop(y), ids, stats
 
 
+    def forward_cached(self, x, cos, sin, previous, retain, mask):
+        y, saved = self.attn.forward_cached(self.n1(x), cos, sin, previous, retain, mask)
+        x = x + y
+        return x + self.ffn(self.n2(x)), saved
+
+
 class Backbone(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -370,6 +392,39 @@ class Backbone(nn.Module):
         self.loop_embed = nn.Embedding(cfg.n_loops, cfg.d_model)
         nn.init.normal_(self.loop_embed.weight, std=0.02)
         self.norm = nn.RMSNorm(cfg.d_model)
+
+    def forward_cached(self, x, cache, retain):
+        """Run a suffix for a dense model in eval mode, retaining the stable prefix of length retain."""
+        cfg = self.cfg
+        if self.training or cfg.moe:
+            raise ValueError("cached forward requires a dense model in eval mode")
+        start = 0 if cache is None else cache[0][0].size(2)
+        stop = start + x.size(1)
+        cos, sin = rope_tables(stop, cfg.d_model // cfg.n_heads, cfg.rope_base, x.device)
+        cos, sin = cos[None, None, start:], sin[None, None, start:]
+        mask = None
+        if start and x.size(1) > 1:
+            keys = torch.arange(stop, device=x.device)
+            queries = torch.arange(start, stop, device=x.device)
+            mask = keys[None, :] <= queries[:, None]
+
+        saved = []
+
+        def run(block, hidden):
+            previous = None if cache is None else cache[len(saved)]
+            hidden, kv = block.forward_cached(hidden, cos, sin, previous, retain, mask)
+            saved.append(kv)
+            return hidden
+
+        for block in self.prelude:
+            x = run(block, x)
+        for loop in range(cfg.n_loops):
+            x = x + self.loop_embed.weight[loop]
+            for block in self.core:
+                x = run(block, x)
+        for block in self.coda:
+            x = run(block, x)
+        return self.norm(x), tuple(saved)
 
     def _run(self, block, *args):
         if self.cfg.grad_checkpoint and self.training and torch.is_grad_enabled():

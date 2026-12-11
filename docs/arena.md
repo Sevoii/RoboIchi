@@ -9,7 +9,7 @@ works; the new runner uses the raw `poll()` protocol because our model needs the
 
 ```
 python -m roboichi.agents.head_to_head --ours runs/<name> --games 4000 --format 1v3 --device cuda --out report.json \
-       [--opponent mortal|random|ours:<ckpt2>] [--seed 0] [--slots 256] [--batch-size 64] [--amp bf16] [--sample]
+       [--kv-cache] [--opponent mortal|random|ours:<ckpt2>] [--seed 0] [--slots 256] [--batch-size 64] [--amp bf16] [--sample]
 ```
 `--ours` = run dir (best export), export dir, `ckpt_*` dir or `model.safetensors`; the `ModelConfig` is rebuilt from
 the checkpoint's own config: a run dir resolves `best.json` once and uses that export dir's `model.safetensors` +
@@ -24,6 +24,17 @@ res = play_match(default_env_factory(threads=8), {"ours": ModelAgent(ckpt, devic
                  "1v3", n_walls=1000, seed=0, slots=256)
 res.stats(n_boot=2000)   # or res.to_dict()
 ```
+
+## Archive gameplay statistics
+
+For a new run, use `--raw --out <series>/<run>/match.json --log-dir <series>/<run>/mjai`
+after creating the run directory. Each leaf directory holds one completed run. Use fresh wall seeds
+and the same checkpoint, opponent and playing settings for every run in a series.
+
+Run `python -m roboichi.arena.gameplay_stats <series>` after adding a completed run. The command saves
+`game_stats.jsonl` in each run and regenerates `gameplay_summary.json` and `gameplay_summary.md` at the
+series root. Cumulative rates are computed from summed counts. The summarizer rejects overlapping wall
+seeds and leaves the original compressed MJAI logs and match reports available for reanalysis.
 
 ## ModelAgent
 
@@ -44,10 +55,11 @@ res.stats(n_boot=2000)   # or res.to_dict()
   dropped, `pos_shift` handled), no suit permutation / history dropout. Batches go through `collate_pretrain` (pad to 64),
   rows sorted by length, `batch_size` sequences per forward under `torch.inference_mode` + autocast. `torch.compile`
   is optional (`compile=True`, dynamic shapes), not used by default.
-* Cost: every decision exports and re-runs the whole prefix (O(L) export, O(L) model per decision, O(L^2) attention).
-  Export time was negligible on CPU (0.2 s of 94 s); the model forward dominates. **Later optimisations:** KV cache per
-  (game, seat) (the stream is append-only except the tentative ACT_KAN of a kan-select decision), a batched Rust token
-  export, CUDA graphs / compile.
+* `--kv-cache` enables attention caching for dense eager inference. Each seat processes new tokens against its
+  cached history. Rows with the same cache and suffix lengths batch together. The arena discards cache state on
+  slot reuse, rebuilds it when the tokenizer drops old rounds, and excludes tentative kan tokens from the
+  saved state. The tokenizer still exports the full prefix. Use the same checkpoint and omit `--kv-cache` to
+  compare the full-prefix inference path.
 
 ## Duplicate format
 

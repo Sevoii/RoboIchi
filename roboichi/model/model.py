@@ -61,6 +61,15 @@ class MahjongModel(nn.Module):
             out.update(experts=experts, **aux)
         return out
 
+    def policy_cached(self, batch, cache, retain, masks, kan_select):
+        """Score the last token in an unpadded suffix and return the new attention cache."""
+        h, saved = self.backbone.forward_cached(self.embed(batch), cache, retain)
+        head = self.heads.kan_select if kan_select else self.heads.policy
+        logits = head(h[:, -1]).float()
+        actions = torch.arange(logits.size(-1), device=logits.device)
+        legal = ((masks[:, None] >> actions) & 1).bool()
+        return logits.masked_fill(~legal, NEG), saved
+
     def count_params(self):
         """(total, active per token): active = everything except the routed experts that a token skips."""
         c = self.cfg
