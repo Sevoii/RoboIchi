@@ -562,7 +562,8 @@ sizes. Windows logged no `nvlddmkm`, TDR or WHEA event. The driver is 610.88; to
 
 ### 12.5 Per-decision normalisation results; the crashes are the WSL CUDA layer (2026-12-10)
 
-**Per-decision normalisation (`loss.head_norm = "decisions"`) is the new default for round runs.** Val joint NLL (the metric
+**Per-decision normalisation (`loss.head_norm = "decisions"`) wins at proxy and base size**; the configs still default to
+`"head"` until it is switched on for the full run. Val joint NLL (the metric
 does not depend on `head_norm`, `loss.py` line 280):
 
 | run | tokens | val joint NLL | old normalisation |
