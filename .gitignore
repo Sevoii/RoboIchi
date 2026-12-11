@@ -31,6 +31,8 @@ mortal/mortal_bot_example.zip
 mortal/logs
 # Preprocessed shards
 /data/
+/.env
+/shard-map.json
 
 # Third-party clones
 third_party/
